@@ -89,6 +89,51 @@ test("Add image Upload source menu selects only its owned Upload action and assi
   expect(clickCounts).toMatchObject({ add: 1, drive: 0, photos: 0, upload: 1, input: 1 });
 });
 
+test("Animate Add image role=group binds Upload to its own input among three sources", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"></section></aside>`);
+  await page.evaluate(() => {
+    const panel = document.querySelector<HTMLElement>("[role=tabpanel]")!;
+    const add = document.createElement("button"); add.id = `add-${crypto.randomUUID()}`; add.setAttribute("aria-label", "Add image"); add.setAttribute("aria-haspopup", "dialog"); add.setAttribute("aria-expanded", "true"); add.textContent = "Add image"; panel.append(add);
+    const group = document.createElement("div"); group.setAttribute("role", "group"); group.setAttribute("aria-labelledby", add.id); panel.append(group);
+    const counts = { drive: 0, photos: 0, upload: 0, driveInput: 0, photosInput: 0, uploadInput: 0, inputEvents: 0, changeEvents: 0 };
+    for (const label of ["Drive", "Photos", "Upload"] as const) {
+      const option = document.createElement("div"); option.dataset.option = label;
+      const button = document.createElement("button"); button.setAttribute("aria-label", label); button.textContent = label;
+      const fileInput = document.createElement("input"); fileInput.type = "file"; fileInput.accept = "image/png, image/jpeg"; fileInput.hidden = true;
+      fileInput.addEventListener("click", () => { counts[`${label.toLowerCase()}Input` as "driveInput" | "photosInput" | "uploadInput"] += 1; });
+      if (label === "Upload") {
+        fileInput.addEventListener("input", () => { counts.inputEvents += 1; });
+        fileInput.addEventListener("change", () => { counts.changeEvents += 1; const image = document.createElement("img"); image.alt = "Uploaded image preview"; image.src = URL.createObjectURL(fileInput.files![0]!); const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(image, remove); });
+      }
+      button.addEventListener("click", () => { counts[label.toLowerCase() as "drive" | "photos" | "upload"] += 1; fileInput.click(); });
+      option.append(button, fileInput); group.append(option);
+    }
+    (window as unknown as { testCounts: typeof counts }).testCounts = counts;
+  });
+  expect(await page.evaluate(inspectVidsAiComposerInPage)).toMatchObject({ state: "ready", fileInputCount: 3, addImageCount: 1 });
+  for (const { width, height } of [{ width: 286, height: 512 }, { width: 512, height: 286 }]) {
+    await page.locator("[role=tabpanel] img[alt='Uploaded image preview']").evaluateAll((images) => images.forEach((image) => image.remove()));
+    await page.locator("[role=tabpanel] button[aria-label='Remove image']").evaluateAll((buttons) => buttons.forEach((button) => button.remove()));
+    const dataUrl = await page.evaluate(({ width, height }) => { const canvas = document.createElement("canvas"); canvas.width = width; canvas.height = height; return canvas.toDataURL("image/png"); }, { width, height });
+    const payloadBase64 = dataUrl.slice(dataUrl.indexOf(",") + 1), payloadBytes = Uint8Array.from(atob(payloadBase64), (value) => value.charCodeAt(0));
+    const result = await page.evaluate(uploadVidsReferenceInPage, { base64: payloadBase64, mimeType: "image/png", byteSize: payloadBytes.length, width, height, sha256: await sha256Bytes(payloadBytes), timeoutMs: 3000 });
+    expect(result).toMatchObject({ ok: true, previewWidth: width, previewHeight: height });
+  }
+  expect(await page.evaluate(() => (window as unknown as { testCounts: Record<string, number> }).testCounts)).toEqual({ drive: 0, photos: 0, upload: 2, driveInput: 0, photosInput: 0, uploadInput: 2, inputEvents: 2, changeEvents: 2 });
+});
+
+test("actual role=group structure rejects missing or ambiguous Upload actions without selecting other sources", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  for (const uploadCount of [0, 2]) {
+    await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="dynamic-add-${uploadCount}" aria-label="Add image" aria-haspopup="dialog" aria-expanded="true">Add image</button><div role="group" aria-labelledby="dynamic-add-${uploadCount}">${["Drive", "Photos", ...Array(uploadCount).fill("Upload")].map((label) => `<div><button aria-label="${label}">${label}</button><input type="file" accept="image/png, image/jpeg" hidden></div>`).join("")}</div></section></aside>`);
+    await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[role=group] button")].forEach((button) => button.addEventListener("click", () => { button.dataset.clicked = "true"; })));
+    const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 1000 });
+    expect(result).toMatchObject({ ok: false, reason: uploadCount ? "upload_source_action_ambiguous" : "upload_source_action_missing" });
+    expect(await page.locator("[role=group] button[data-clicked=true]").count()).toBe(0);
+  }
+});
+
 test("pre-open Upload menu is reused; missing or ambiguous Upload fails without choosing Drive or Photos", async ({ page }) => {
   await page.goto("http://127.0.0.1:5173/");
   for (const actions of [[], ["Upload", "Upload"]]) {
@@ -100,18 +145,19 @@ test("pre-open Upload menu is reused; missing or ambiguous Upload fails without 
   }
 });
 
-test("waits for a delayed portal Upload menu after Add image rerenders its control", async ({ page }) => {
+test("waits for a delayed owned Upload group after Add image rerenders with a new id", async ({ page }) => {
   await page.goto("http://127.0.0.1:5173/");
-  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add" aria-label="Add image" aria-controls="delayed-menu">Add image</button></section></aside>`);
+  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add-before" aria-label="Add image" aria-haspopup="dialog">Add image</button></section></aside>`);
   await page.evaluate(() => {
-    const add = document.querySelector<HTMLButtonElement>("#add")!, panel = document.querySelector<HTMLElement>("[role=tabpanel]")!;
+    const add = document.querySelector<HTMLButtonElement>("#add-before")!, panel = document.querySelector<HTMLElement>("[role=tabpanel]")!;
     add.addEventListener("click", () => {
-      const replacement = add.cloneNode(true) as HTMLButtonElement; add.replaceWith(replacement);
+      const replacement = add.cloneNode(true) as HTMLButtonElement; replacement.id = `add-after-${crypto.randomUUID()}`; replacement.setAttribute("aria-expanded", "true"); add.replaceWith(replacement);
       setTimeout(() => {
-        const menu = document.createElement("div"); menu.id = "delayed-menu"; menu.setAttribute("role", "menu"); menu.setAttribute("aria-labelledby", "add");
-        const upload = document.createElement("button"); upload.setAttribute("role", "menuitem"); upload.textContent = "Upload";
-        upload.addEventListener("click", () => { const fileInput = document.createElement("input"); fileInput.type = "file"; fileInput.accept = "image/png, image/jpeg"; fileInput.hidden = true; fileInput.addEventListener("click", () => fileInput.dataset.clicked = "true"); fileInput.addEventListener("change", () => { const preview = document.createElement("img"); preview.alt = "Uploaded image preview"; preview.src = URL.createObjectURL(fileInput.files![0]!); const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(preview, remove); }); panel.append(fileInput); fileInput.click(); });
-        menu.append(upload); document.body.append(menu);
+        const menu = document.createElement("div"); menu.setAttribute("role", "group"); menu.setAttribute("aria-labelledby", replacement.id);
+        const option = document.createElement("div"), upload = document.createElement("button"), fileInput = document.createElement("input");
+        upload.setAttribute("aria-label", "Upload"); upload.textContent = "Upload"; fileInput.type = "file"; fileInput.accept = "image/png, image/jpeg"; fileInput.hidden = true;
+        fileInput.addEventListener("click", () => fileInput.dataset.clicked = "true"); fileInput.addEventListener("change", () => { const preview = document.createElement("img"); preview.alt = "Uploaded image preview"; preview.src = URL.createObjectURL(fileInput.files![0]!); const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(preview, remove); });
+        upload.addEventListener("click", () => fileInput.click()); option.append(upload, fileInput); menu.append(option); panel.append(menu);
       }, 120);
     });
   });

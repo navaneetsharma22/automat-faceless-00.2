@@ -51,7 +51,14 @@ export function inspectVidsAiComposerInPage(): VidsComposerInspection {
     const preview = previews[0]!;
     return { ...result, state: "existing_preview_unbound", reason: previews.length === 1 ? "existing_preview_unbound" : "preview_ambiguous", previewLoaded: preview.complete && preview.naturalWidth > 0 && preview.naturalHeight > 0, previewWidth: preview.naturalWidth, previewHeight: preview.naturalHeight };
   }
-  if (addImage.length !== 1 || fileInputs.length > 1) return { ...result, state: fileInputs.length > 1 || addImage.length > 1 ? "ambiguous" : "missing", reason: fileInputs.length > 1 || addImage.length > 1 ? "image_input_ambiguous" : "image_input_unavailable" };
+  if (addImage.length !== 1) return { ...result, state: addImage.length ? "ambiguous" : "missing", reason: addImage.length ? "image_input_ambiguous" : "image_input_unavailable" };
+  const addButton = addImage[0]!;
+  const ownedOpenSourceGroups = addButton.id ? [...document.querySelectorAll<HTMLElement>("[role='group']")].filter(visible)
+    .filter((group) => (group.getAttribute("aria-labelledby") ?? "").split(/\s+/).includes(addButton.id)) : [];
+  const isOpenUploadSourceMenu = ownedOpenSourceGroups.length === 1 && [...ownedOpenSourceGroups[0]!.querySelectorAll<HTMLElement>("button,[role='menuitem'],[role='option']")]
+    .filter(visible).filter((action) => accessibleName(action) === "Upload").length === 1;
+  if (isOpenUploadSourceMenu) return { ...result, state: "ready" };
+  if (fileInputs.length > 1) return { ...result, state: "ambiguous", reason: "image_input_ambiguous" };
   // Animate may expose its owned Add image source menu before creating the
   // actual file input. That is a valid, reviewable pre-upload composer state.
   if (fileInputs.length === 0) return { ...result, state: "ready" };
