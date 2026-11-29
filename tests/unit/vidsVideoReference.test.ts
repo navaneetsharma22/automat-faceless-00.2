@@ -325,14 +325,14 @@ describe("P10.1 Google Vids prepared reference attachment", () => {
   });
 
   it("keeps the post-Upload input lifecycle failure uncertain and never retries it", async () => {
-    const fixture = await setup({ uploadSuccess: false, uploadFailureReason: "upload_file_input_unavailable" });
+    const fixture = await setup({ uploadSuccess: false, uploadFailureReason: "upload_file_input_activation_unavailable" });
     const first = await fixture.handler.attach(batchId, itemId);
-    expect(first).toMatchObject({ status: "uncertain", reason: "upload_file_input_unavailable" });
+    expect(first).toMatchObject({ status: "uncertain", reason: "upload_file_input_activation_unavailable" });
     const operation = first.operation as { id: string };
-    expect(await fixture.repositories.getVidsVideoAttachmentOperation(operation.id)).toMatchObject({ status: "uncertain", failureStage: "upload", reason: "upload_file_input_unavailable" });
+    expect(await fixture.repositories.getVidsVideoAttachmentOperation(operation.id)).toMatchObject({ status: "uncertain", failureStage: "upload", reason: "upload_file_input_activation_unavailable" });
     const restarted = createVidsVideoAttachmentHandler({ repositories: fixture.repositories, scripting: fixture.scripting, getTab: async (tabId) => ({ id: tabId, url: canonicalTarget }), revalidate: async () => undefined });
     const second = await restarted.attach(batchId, itemId);
-    expect(second).toMatchObject({ status: "uncertain", reason: "upload_file_input_unavailable" });
+    expect(second).toMatchObject({ status: "uncertain", reason: "upload_file_input_activation_unavailable" });
     expect(fixture.scripting.executeScript).toHaveBeenCalledTimes(2);
   });
 

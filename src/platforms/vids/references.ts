@@ -56,11 +56,66 @@ export async function uploadVidsReferenceInPage(input: {
   let panel = panels[0]!;
   const previews = [...panel.querySelectorAll<HTMLImageElement>("img[alt='Uploaded image preview']")].filter(visible);
   if (previews.length) return { ok: false, reason: previews.length === 1 ? "existing_preview_unbound" : "preview_ambiguous", href };
+  let bytes: Uint8Array;
+  try {
+    const binary = atob(input.base64);
+    if (binary.length !== input.byteSize || input.byteSize < 1 || input.byteSize > 12 * 1024 * 1024) return { ok: false, reason: "reference_payload_invalid", href };
+    bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  } catch {
+    return { ok: false, reason: "reference_payload_invalid", href };
+  }
+  const signatureOk = input.mimeType === "image/png"
+    ? bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (!signatureOk) return { ok: false, reason: "reference_format_invalid", href };
+  const exactBytes = bytes.slice().buffer as ArrayBuffer;
+  try {
+    const image = await createImageBitmap(new Blob([exactBytes], { type: input.mimeType }), { imageOrientation: "from-image" });
+    const dimensionsMatch = image.width === input.width && image.height === input.height && image.width * image.height <= 40_000_000;
+    image.close();
+    if (!dimensionsMatch) return { ok: false, reason: "reference_dimensions_mismatch", href };
+  } catch {
+    return { ok: false, reason: "reference_decode_failed", href };
+  }
+  let file: File;
+  let transfer: DataTransfer;
+  try {
+    file = new File([exactBytes], input.mimeType === "image/png" ? "prepared-reference.png" : "prepared-reference.jpg", { type: input.mimeType, lastModified: 0 });
+    transfer = new DataTransfer();
+    transfer.items.add(file);
+    const fileBytes = await file.arrayBuffer();
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", fileBytes));
+    const fileSha256 = [...digest].map((value) => value.toString(16).padStart(2, "0")).join("");
+    if (fileSha256 !== input.sha256) return { ok: false, reason: "reference_payload_hash_mismatch", href };
+  } catch {
+    return { ok: false, reason: "reference_payload_hash_unavailable", href };
+  }
   const inputs = [...panel.querySelectorAll<HTMLInputElement>("input[type='file']")];
   const addButtons = [...panel.querySelectorAll<HTMLButtonElement>("button")].filter(visible).filter((button) => name(button) === "Add image");
   if (addButtons.length !== 1) return { ok: false, reason: addButtons.length > 1 ? "add_image_button_ambiguous" : "add_image_button_unavailable", href };
   let fileInput = inputs.length === 1 ? inputs[0] : undefined;
   let inputIsCurrentlyOwned: (candidate: HTMLInputElement, currentPanel: HTMLElement) => boolean = (candidate, currentPanel) => currentPanel.contains(candidate);
+  let submitted = false;
+  const deliverToInput = (candidate: HTMLInputElement, currentPanel: HTMLElement): string | undefined => {
+    if (!candidate.isConnected || !inputIsCurrentlyOwned(candidate, currentPanel)) return "upload_file_input_ownership_lost";
+    const accepted = candidate.accept.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean).sort().join(",");
+    if (candidate.multiple || accepted !== "image/jpeg,image/png") return "image_input_contract_unsupported";
+    try {
+      candidate.files = transfer.files;
+    } catch {
+      return "file_input_assignment_unsupported";
+    }
+    if (candidate.files?.length !== 1 || candidate.files[0] !== file || candidate.files[0]?.size !== input.byteSize || candidate.files[0]?.type !== input.mimeType)
+      return "file_input_assignment_failed";
+    submitted = true;
+    try {
+      candidate.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      candidate.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    } catch {
+      return "upload_event_delivery_uncertain";
+    }
+    return undefined;
+  };
   if (inputs.length !== 1) {
     const addButton = addButtons[0]!;
     if (!addButton.id) addButton.id = `vids-add-image-${crypto.randomUUID()}`;
@@ -119,96 +174,48 @@ export async function uploadVidsReferenceInPage(input: {
     const uploadAction = actions[0]!;
     const owningMenu = menus.find((menu) => menu.contains(uploadAction));
     const wrapperInput = owningMenu ? relatedInput(uploadAction, owningMenu) : undefined;
-    const inputsBeforeUpload = new Set([...document.querySelectorAll<HTMLInputElement>("input[type='file']")]);
-    const clickedInputs = new Set<HTMLInputElement>();
-    const insertedInputs = new Set<HTMLInputElement>();
-    let inputObservationOverflow = false;
-    const captureInputClick = (event: Event) => { if (event.target instanceof HTMLInputElement && event.target.type === "file") clickedInputs.add(event.target); };
-    const rememberInsertedInput = (candidate: HTMLInputElement) => {
-      if (inputsBeforeUpload.has(candidate) || insertedInputs.has(candidate)) return;
+    const processedClicks = new WeakSet<Event>();
+    let activationSeen = false;
+    let activationFailure: string | undefined;
+    const captureInputActivation = (event: Event) => {
+      if (!(event.target instanceof HTMLInputElement) || event.target.type !== "file" || processedClicks.has(event)) return;
+      processedClicks.add(event);
+      const wasAlreadyCancelled = event.defaultPrevented;
+      if (event.cancelable) event.preventDefault();
+      activationSeen = true;
+      if (!event.cancelable || !event.defaultPrevented) { activationFailure = "upload_file_chooser_cancellation_unavailable"; return; }
+      if (wasAlreadyCancelled) { activationFailure = "upload_file_activation_cancelled"; return; }
+      if (fileInput) { activationFailure = "upload_file_activation_ambiguous"; return; }
       const active = activeAnimatePanel();
-      if (!active.panel || !(active.panel.contains(candidate) || associatedMenus().some((menu) => menu.contains(candidate)))) return;
-      if (insertedInputs.size >= 8) { inputObservationOverflow = true; return; }
-      insertedInputs.add(candidate);
-    };
-    const collectInputs = (node: Node) => {
-      if (node instanceof HTMLInputElement && node.type === "file") rememberInsertedInput(node);
-      if (node instanceof Element) node.querySelectorAll<HTMLInputElement>("input[type='file']").forEach(rememberInsertedInput);
-    };
-    const observer = new MutationObserver((records) => records.forEach((record) => record.addedNodes.forEach(collectInputs)));
-    observer.observe(document.documentElement, { childList: true, subtree: true });
-    const stopObserving = () => { document.removeEventListener("click", captureInputClick, true); observer.disconnect(); };
-    document.addEventListener("click", captureInputClick, true);
-    try { uploadAction.click(); } catch { stopObserving(); return { ok: false, reason: "upload_source_action_failed", href }; }
-    const inputDeadline = Date.now() + Math.max(1_000, Math.min(input.timeoutMs, 30_000));
-    while (Date.now() < inputDeadline) {
-      const active = activeAnimatePanel();
-      if (active.reason || !active.panel) { stopObserving(); return { ok: false, reason: active.reason ?? "animate_panel_changed_after_upload", href }; }
+      if (active.reason || !active.panel) { activationFailure = active.reason ?? "animate_panel_unavailable_during_upload"; return; }
       panel = active.panel;
-      if (inputObservationOverflow) { stopObserving(); return { ok: false, reason: "upload_file_input_ambiguous", href }; }
-      const associated = new Set([...clickedInputs, ...insertedInputs, ...(wrapperInput ? [wrapperInput] : [])]);
-      const candidates = [...associated].filter((candidate) => candidate.isConnected && inputIsCurrentlyOwned(candidate, panel));
-      if (candidates.length > 1) { stopObserving(); return { ok: false, reason: "image_input_ambiguous", href }; }
-      if (clickedInputs.size === 1 && wrapperInput && !clickedInputs.has(wrapperInput)) { stopObserving(); return { ok: false, reason: "upload_file_input_binding_mismatch", href }; }
-      if (candidates.length === 1) { fileInput = candidates[0]!; break; }
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    stopObserving();
-    if (!fileInput) return { ok: false, reason: "upload_file_input_unavailable", href };
+      if (wrapperInput && event.target !== wrapperInput) { activationFailure = "upload_file_input_binding_mismatch"; return; }
+      const liveMenus = associatedMenus();
+      inputIsCurrentlyOwned = (candidate, currentPanel) => currentPanel.contains(candidate) || liveMenus.some((menu) => menu.isConnected && menu.contains(candidate));
+      const failure = deliverToInput(event.target, panel);
+      if (failure) { activationFailure = failure; return; }
+      fileInput = event.target;
+    };
+    const stopCapturing = () => {
+      document.removeEventListener("click", captureInputActivation, true);
+      wrapperInput?.removeEventListener("click", captureInputActivation, true);
+    };
+    document.addEventListener("click", captureInputActivation, true);
+    wrapperInput?.addEventListener("click", captureInputActivation, true);
+    try { uploadAction.click(); } catch { stopCapturing(); return { ok: false, reason: "upload_source_action_failed", href }; }
+    const inputDeadline = Date.now() + Math.max(1_000, Math.min(input.timeoutMs, 30_000));
+    while (!activationSeen && Date.now() < inputDeadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    stopCapturing();
+    if (activationFailure) return { ok: false, ...(submitted ? { submitted: true } : {}), reason: activationFailure, href };
+    if (!activationSeen || !fileInput || !submitted) return { ok: false, reason: "upload_file_input_activation_unavailable", href };
+  } else {
+    const active = activeAnimatePanel();
+    if (active.reason || !active.panel) return { ok: false, reason: active.reason ?? "animate_panel_unavailable_before_upload", href };
+    panel = active.panel;
+    const failure = deliverToInput(fileInput!, panel);
+    if (failure) return { ok: false, ...(submitted ? { submitted: true } : {}), reason: failure, href };
   }
-  if (!fileInput) return { ok: false, reason: "upload_file_input_unavailable", href };
-  const accepted = fileInput.accept.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean).sort().join(",");
-  if (fileInput.multiple || accepted !== "image/jpeg,image/png" || !["image/png", "image/jpeg"].includes(input.mimeType) || input.byteSize < 1 || input.byteSize > 12 * 1024 * 1024) return { ok: false, reason: "image_input_contract_unsupported", href };
-  let bytes: Uint8Array;
-  try {
-    const binary = atob(input.base64);
-    if (binary.length !== input.byteSize) return { ok: false, reason: "reference_payload_invalid", href };
-    bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-  } catch {
-    return { ok: false, reason: "reference_payload_invalid", href };
-  }
-  const signatureOk = input.mimeType === "image/png"
-    ? bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
-    : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  if (!signatureOk) return { ok: false, reason: "reference_format_invalid", href };
-  const exactBytes = bytes.slice().buffer as ArrayBuffer;
-  try {
-    const image = await createImageBitmap(new Blob([exactBytes], { type: input.mimeType }), { imageOrientation: "from-image" });
-    const dimensionsMatch = image.width === input.width && image.height === input.height && image.width * image.height <= 40_000_000;
-    image.close();
-    if (!dimensionsMatch) return { ok: false, reason: "reference_dimensions_mismatch", href };
-  } catch {
-    return { ok: false, reason: "reference_decode_failed", href };
-  }
-  const activeBeforeAssignment = activeAnimatePanel();
-  if (activeBeforeAssignment.reason || !activeBeforeAssignment.panel) return { ok: false, reason: activeBeforeAssignment.reason ?? "animate_panel_changed_before_upload_assignment", href };
-  panel = activeBeforeAssignment.panel;
-  if (!fileInput.isConnected || !inputIsCurrentlyOwned(fileInput, panel)) return { ok: false, reason: "upload_file_input_ownership_lost", href };
-  let file: File;
-  let transfer: DataTransfer;
-  try {
-    file = new File([exactBytes], input.mimeType === "image/png" ? "prepared-reference.png" : "prepared-reference.jpg", { type: input.mimeType, lastModified: 0 });
-    transfer = new DataTransfer();
-    transfer.items.add(file);
-    fileInput.files = transfer.files;
-  } catch {
-    return { ok: false, reason: "file_input_assignment_unsupported", href };
-  }
-  if (fileInput.files?.length !== 1 || fileInput.files[0]?.size !== input.byteSize || fileInput.files[0]?.type !== input.mimeType) return { ok: false, reason: "file_input_assignment_failed", href };
-  try {
-    const fileBytes = await fileInput.files[0]!.arrayBuffer();
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", fileBytes));
-    const fileSha256 = [...digest].map((value) => value.toString(16).padStart(2, "0")).join("");
-    if (fileSha256 !== input.sha256) return { ok: false, reason: "file_input_hash_mismatch", href };
-  } catch {
-    return { ok: false, reason: "file_input_hash_unavailable", href };
-  }
-  try {
-    fileInput.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-    fileInput.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-  } catch {
-    return { ok: false, submitted: true, reason: "upload_event_delivery_uncertain", href };
-  }
+  if (!fileInput || !submitted) return { ok: false, reason: "upload_file_input_activation_unavailable", href };
   const deadline = Date.now() + Math.max(1_000, Math.min(input.timeoutMs, 30_000));
   while (Date.now() < deadline) {
     const currentSidebars = [...document.querySelectorAll<HTMLElement>("[role='complementary']")].filter(visible).filter((element) => name(element) === "AI video clip");
