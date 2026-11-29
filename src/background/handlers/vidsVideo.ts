@@ -69,7 +69,7 @@ export function createVidsVideoGenerateHandler(deps: {
     return { selected, binding } as const;
   }
 
-  async function inspectAndEnter(batch: ReturnType<typeof PreparedVideoBatchRecordSchema.parse>, item: ReturnType<typeof PreparedVideoBatchRecordSchema.parse>["items"][number], documentId: string) {
+  async function inspectAndEnter(batch: ReturnType<typeof PreparedVideoBatchRecordSchema.parse>, item: ReturnType<typeof PreparedVideoBatchRecordSchema.parse>["items"][number], documentId: string, upload: { sha256: string; mimeType: "image/png" | "image/jpeg"; byteSize: number; width: number; height: number }) {
     const target = await validateTarget(batch);
     if ("reason" in target) return { reason: target.reason } as const;
     if (target.binding.documentId !== documentId) return { reason: "vids_document_changed" } as const;
@@ -77,7 +77,7 @@ export function createVidsVideoGenerateHandler(deps: {
     try {
       [response] = await deps.scripting.executeScript({
         target: { tabId: target.selected.tabId, documentIds: [documentId] }, world: "MAIN", func: enterVidsPromptInPage,
-        args: [{ prompt: item.rawJsonBody, expectedSha256: item.contentHash, referenceSha256: item.reference.sha256, referenceMimeType: item.reference.mimeType as "image/png" | "image/jpeg", referenceByteSize: item.reference.byteSize, referenceWidth: item.reference.width, referenceHeight: item.reference.height, timeoutMs: 2500 }],
+        args: [{ prompt: item.rawJsonBody, expectedSha256: item.contentHash, referenceSha256: upload.sha256, referenceMimeType: upload.mimeType, referenceByteSize: upload.byteSize, referenceWidth: upload.width, referenceHeight: upload.height, timeoutMs: 2500 }],
       });
     } catch { return { reason: "vids_prompt_injection_failed" } as const; }
     if (response?.documentId !== documentId) return { reason: "vids_document_changed" } as const;
@@ -88,7 +88,7 @@ export function createVidsVideoGenerateHandler(deps: {
     if (!result?.ok) return { reason: safeReason(result?.reason, "vids_prompt_entry_failed"), result } as const;
     if (result.expectedSha256 !== item.contentHash || result.actualSha256 !== item.contentHash || !result.immediateMatch || !result.settledMatch || (result.stableReads ?? 0) < 3)
       return { reason: "vids_exact_prompt_readback_failed", result } as const;
-    if (result.referenceSha256 !== item.reference.sha256 || result.referenceByteSize !== item.reference.byteSize || !["selected_file_sha256", "preview_blob_sha256"].includes(result.referenceProofSource ?? ""))
+    if (result.referenceSha256 !== upload.sha256 || result.referenceByteSize !== upload.byteSize || !["selected_file_sha256", "preview_blob_sha256"].includes(result.referenceProofSource ?? ""))
       return { reason: "vids_reference_identity_mismatch", result } as const;
     if (result.generateCount !== 1) return { reason: result.generateCount ? "vids_generate_control_ambiguous" : "vids_generate_control_missing", result } as const;
     if (result.generateDisabled) return { reason: "generate_disabled", result } as const;
@@ -131,7 +131,8 @@ export function createVidsVideoGenerateHandler(deps: {
     const attachment = await deps.repositories.getVidsVideoAttachmentOperation(`vids:${await sha256Hex(`${batch.id}\u0000${item.itemId}`)}`);
     const parsedAttachment = VidsVideoAttachmentOperationSchema.safeParse(attachment);
     const pinned = await deps.repositories.getReferenceById(item.reference.referenceId);
-    if (!parsedAttachment.success || parsedAttachment.data.status !== "attached" || parsedAttachment.data.preparedBatchId !== batch.id || parsedAttachment.data.itemId !== item.itemId || parsedAttachment.data.shotId !== item.canonicalShotId || parsedAttachment.data.referenceId !== item.reference.referenceId || parsedAttachment.data.assignmentVersion !== item.reference.assignmentVersion || parsedAttachment.data.referenceSha256 !== item.reference.sha256 || parsedAttachment.data.tabId !== batch.target.tabId || parsedAttachment.data.documentId !== batch.target.documentId || parsedAttachment.data.canonicalTarget !== batch.target.canonicalTarget || parsedAttachment.data.uploadEvidence?.exactBytesSha256 !== item.reference.sha256 || parsedAttachment.data.uploadEvidence.byteSize !== item.reference.byteSize || parsedAttachment.data.uploadEvidence.mimeType !== item.reference.mimeType || parsedAttachment.data.uploadEvidence.previewWidth !== item.reference.width || parsedAttachment.data.uploadEvidence.previewHeight !== item.reference.height)
+    const uploadRepresentation = parsedAttachment.success ? parsedAttachment.data.uploadRepresentation : undefined;
+    if (!parsedAttachment.success || parsedAttachment.data.status !== "attached" || parsedAttachment.data.preparedBatchId !== batch.id || parsedAttachment.data.itemId !== item.itemId || parsedAttachment.data.shotId !== item.canonicalShotId || parsedAttachment.data.referenceId !== item.reference.referenceId || parsedAttachment.data.assignmentVersion !== item.reference.assignmentVersion || parsedAttachment.data.referenceSha256 !== item.reference.sha256 || parsedAttachment.data.tabId !== batch.target.tabId || parsedAttachment.data.documentId !== batch.target.documentId || parsedAttachment.data.canonicalTarget !== batch.target.canonicalTarget || parsedAttachment.data.uploadEvidence?.exactBytesSha256 !== item.reference.sha256 || parsedAttachment.data.uploadEvidence.uploadRepresentationSha256 !== uploadRepresentation?.sha256 || parsedAttachment.data.uploadEvidence.sourceByteSize !== item.reference.byteSize || parsedAttachment.data.uploadEvidence.sourceWidth !== item.reference.width || parsedAttachment.data.uploadEvidence.sourceHeight !== item.reference.height || !uploadRepresentation || uploadRepresentation.sourceSha256 !== item.reference.sha256 || uploadRepresentation.sourceMimeType !== item.reference.mimeType || uploadRepresentation.sourceByteSize !== item.reference.byteSize || uploadRepresentation.width !== item.reference.width || uploadRepresentation.height !== item.reference.height || parsedAttachment.data.uploadEvidence.byteSize !== uploadRepresentation.byteSize || parsedAttachment.data.uploadEvidence.mimeType !== uploadRepresentation.mimeType || parsedAttachment.data.uploadEvidence.previewWidth !== uploadRepresentation.width || parsedAttachment.data.uploadEvidence.previewHeight !== uploadRepresentation.height)
       return { status: "blocked", stage: "preflight", reason: "vids_reference_not_attached_or_binding_mismatch" };
     if (!pinned || !ReferenceAssignmentRecordSchema.safeParse(pinned).success || pinned.referenceId !== item.reference.referenceId || pinned.assignmentVersion !== item.reference.assignmentVersion || pinned.workspaceId !== batch.workspaceId || pinned.batchId !== batch.imageSourceBatchId || pinned.batchSourceHash !== batch.imageSourceBatchHash || pinned.shotId !== item.canonicalShotId || pinned.sha256 !== item.reference.sha256 || pinned.mimeType !== item.reference.mimeType || pinned.byteSize !== item.reference.byteSize || pinned.width !== item.reference.width || pinned.height !== item.reference.height)
       return { status: "blocked", stage: "preflight", reason: "prepared_reference_binding_mismatch" };
@@ -143,14 +144,15 @@ export function createVidsVideoGenerateHandler(deps: {
     const before = await validateTarget(batch);
     if ("reason" in before) return { status: "blocked", stage: "preflight", reason: before.reason };
     if (before.binding.documentId !== parsedAttachment.data.documentId) return { status: "blocked", stage: "preflight", reason: "vids_document_changed" };
-    const prepared = await inspectAndEnter(batch, item, before.binding.documentId);
+    const upload = { sha256: uploadRepresentation.sha256, mimeType: uploadRepresentation.mimeType, byteSize: uploadRepresentation.byteSize, width: uploadRepresentation.width, height: uploadRepresentation.height };
+    const prepared = await inspectAndEnter(batch, item, before.binding.documentId, upload);
     if ("reason" in prepared) return { status: "blocked", stage: prepared.reason?.startsWith("reference_") ? "reference_proof" : prepared.result?.promptState ? "prompt_entry" : "generate_preflight", reason: prepared.reason };
 
     const beforeIntent = await validateTarget(batch);
     if ("reason" in beforeIntent || beforeIntent.binding.documentId !== before.binding.documentId || beforeIntent.selected.tabId !== before.selected.tabId || beforeIntent.selected.canonicalTarget !== before.selected.canonicalTarget)
       return { status: "blocked", stage: "generate_preflight", reason: "vids_target_changed_before_intent" };
     // Re-read prompt/reference immediately before creating the one-shot intent.
-    const exactAgain = await inspectAndEnter(batch, item, before.binding.documentId);
+    const exactAgain = await inspectAndEnter(batch, item, before.binding.documentId, upload);
     if ("reason" in exactAgain) return { status: "blocked", stage: "generate_preflight", reason: exactAgain.reason };
     const finalPreIntentTarget = await validateTarget(batch);
     if ("reason" in finalPreIntentTarget || finalPreIntentTarget.binding.documentId !== before.binding.documentId || finalPreIntentTarget.selected.tabId !== before.selected.tabId || finalPreIntentTarget.selected.canonicalTarget !== before.selected.canonicalTarget)
@@ -161,6 +163,7 @@ export function createVidsVideoGenerateHandler(deps: {
     const intent: VidsVideoGenerationOperation = {
       id, preparedBatchId: batch.id, workspaceId: batch.workspaceId, itemId: item.itemId, canonicalShotId: item.canonicalShotId,
       promptHash: item.contentHash, referenceId: item.reference.referenceId, referenceSha256: item.reference.sha256,
+      uploadRepresentationSha256: upload.sha256,
       preIntentReferenceProofSource: exactAgain.result.referenceProofSource,
       ...(retrySource?.preActivationRecovery ? { preActivationRecovery: retrySource.preActivationRecovery } : {}),
       tabId: before.selected.tabId, canonicalTarget: before.selected.canonicalTarget, documentId: before.binding.documentId,
@@ -203,7 +206,7 @@ export function createVidsVideoGenerateHandler(deps: {
     try {
       [response] = await deps.scripting.executeScript({
         target: { tabId: intent.tabId, documentIds: [intent.documentId] }, world: "MAIN", func: activateVidsGenerateInPage,
-        args: [{ prompt: item.rawJsonBody, promptSha256: item.contentHash, referenceSha256: item.reference.sha256, referenceMimeType: item.reference.mimeType as "image/png" | "image/jpeg", referenceByteSize: item.reference.byteSize, referenceWidth: item.reference.width, referenceHeight: item.reference.height }],
+        args: [{ prompt: item.rawJsonBody, promptSha256: item.contentHash, referenceSha256: upload.sha256, referenceMimeType: upload.mimeType, referenceByteSize: upload.byteSize, referenceWidth: upload.width, referenceHeight: upload.height }],
       });
     } catch {
       const operation = await saveOutcome("uncertain", "activation", "vids_generate_delivery_uncertain", true, 1);
@@ -298,6 +301,11 @@ export function createVidsVideoGenerateHandler(deps: {
     const generation = await deps.repositories.getVidsVideoGenerationOperation(await makeId(batch.id, item.itemId));
     const attachmentId = `vids:${await sha256Hex(`${batch.id}\u0000${item.itemId}`)}`;
     const attachment = await deps.repositories.getVidsVideoAttachmentOperation(attachmentId);
+    const storedUpload = attachment?.uploadRepresentation;
+    const legacyOriginalUpload = attachment && (item.reference.mimeType === "image/png" || item.reference.mimeType === "image/jpeg") && attachment.uploadEvidence?.exactBytesSha256 === item.reference.sha256 && attachment.uploadEvidence.byteSize === item.reference.byteSize && attachment.uploadEvidence.mimeType === item.reference.mimeType && attachment.uploadEvidence.previewWidth === item.reference.width && attachment.uploadEvidence.previewHeight === item.reference.height
+      ? { kind: "original" as const, sourceSha256: item.reference.sha256, sha256: item.reference.sha256, mimeType: item.reference.mimeType, byteSize: item.reference.byteSize, width: item.reference.width, height: item.reference.height }
+      : undefined;
+    const upload = storedUpload ?? legacyOriginalUpload;
     const priorQueueItem = currentQueue?.items.find((candidate) => candidate.itemId === item.itemId);
     const receiptBound = Boolean(priorQueueItem?.state === "sent" && priorQueueItem.dispatchReceipt && priorQueueItem.dispatchReceipt.attemptId === generation?.attemptId && priorQueueItem.dispatchReceipt.storedAt === generation?.dispatchedAt);
     const sourceTabId = rebind?.fromTabId ?? batch.target.tabId;
@@ -305,7 +313,7 @@ export function createVidsVideoGenerateHandler(deps: {
     const sourceBindingBound = sourceTabId === batch.target.tabId && sourceDocumentId === batch.target.documentId;
     const previousExecutionBindingBound = Boolean(generation && ((generation.tabId === currentTabId && generation.documentId === currentDocumentId) || (rebind && sourceBindingBound && generation.tabId === sourceTabId && generation.documentId === sourceDocumentId)));
     const operationBound = Boolean(activeBindingBound && receiptBound && previousExecutionBindingBound && generation && generation.status === "dispatched" && generation.activationAttempted === true && generation.activationCount === 1 && generation.dispatchedAt !== undefined && generation.preparedBatchId === batch.id && generation.workspaceId === batch.workspaceId && generation.itemId === item.itemId && generation.canonicalShotId === item.canonicalShotId && generation.promptHash === item.contentHash && generation.referenceId === item.reference.referenceId && generation.referenceSha256 === item.reference.sha256 && generation.canonicalTarget === batch.target.canonicalTarget);
-    const attachmentBound = Boolean(activeBindingBound && previousExecutionBindingBound && attachment && attachment.status === "attached" && attachment.preparedBatchId === batch.id && attachment.itemId === item.itemId && attachment.tabId === generation?.tabId && attachment.canonicalTarget === batch.target.canonicalTarget && attachment.documentId === generation?.documentId && attachment.referenceId === item.reference.referenceId && attachment.referenceSha256 === item.reference.sha256);
+    const attachmentBound = Boolean(activeBindingBound && previousExecutionBindingBound && attachment && attachment.status === "attached" && attachment.preparedBatchId === batch.id && attachment.itemId === item.itemId && attachment.tabId === generation?.tabId && attachment.canonicalTarget === batch.target.canonicalTarget && attachment.documentId === generation?.documentId && attachment.referenceId === item.reference.referenceId && attachment.referenceSha256 === item.reference.sha256 && upload && (storedUpload ? storedUpload.sourceSha256 === item.reference.sha256 && storedUpload.sha256 === attachment.uploadEvidence?.uploadRepresentationSha256 : upload.kind === "original") && (!generation?.uploadRepresentationSha256 ? upload.kind === "original" : generation.uploadRepresentationSha256 === upload.sha256) && attachment.uploadEvidence?.previewWidth === upload.width && attachment.uploadEvidence?.previewHeight === upload.height);
     if (!generation || !attachment || !operationBound || !attachmentBound)
       return { status: "blocked", reason: "vids_previous_item_dispatch_binding_unverified", diagnostics: { stage: "binding", operationBound, attachmentBound, targetBound: false, documentBound: false, expectedPromptSha256: item.contentHash, expectedReferenceSha256: item.reference.sha256 } };
     const targetBatch = currentTabId === batch.target.tabId && currentDocumentId === batch.target.documentId ? batch : { ...batch, target: { ...batch.target, tabId: currentTabId, documentId: currentDocumentId }, manualSettingsDeclaration: { ...batch.manualSettingsDeclaration, tabId: currentTabId, documentId: currentDocumentId } };
@@ -324,12 +332,20 @@ export function createVidsVideoGenerateHandler(deps: {
     let pageResult: Awaited<ReturnType<typeof transitionVidsComposerFromPreviousInPage>> | undefined;
     let expansionDiagnostics: Awaited<ReturnType<typeof transitionVidsComposerFromPreviousInPage>>["diagnostics"] | undefined;
     let handoffTrace = traceContext?.priorTrace;
+    const referenceCandidates = (await Promise.all(batch.items.map(async (candidate) => {
+      const candidateAttachmentId = `vids:${await sha256Hex(`${batch.id}\u0000${candidate.itemId}`)}`;
+      const candidateAttachment = VidsVideoAttachmentOperationSchema.safeParse(await deps.repositories.getVidsVideoAttachmentOperation(candidateAttachmentId));
+      const candidateUpload = candidateAttachment.success && candidateAttachment.data.status === "attached" && candidateAttachment.data.preparedBatchId === batch.id && candidateAttachment.data.itemId === candidate.itemId && candidateAttachment.data.referenceId === candidate.reference.referenceId && candidateAttachment.data.assignmentVersion === candidate.reference.assignmentVersion && candidateAttachment.data.referenceSha256 === candidate.reference.sha256 && candidateAttachment.data.uploadRepresentation?.sourceSha256 === candidate.reference.sha256 && candidateAttachment.data.uploadEvidence?.uploadRepresentationSha256 === candidateAttachment.data.uploadRepresentation.sha256 ? candidateAttachment.data.uploadRepresentation : undefined;
+      if (candidateUpload) return { referenceId: candidate.reference.referenceId, sha256: candidateUpload.sha256, mimeType: candidateUpload.mimeType, byteSize: candidateUpload.byteSize, width: candidateUpload.width, height: candidateUpload.height };
+      if (candidate.reference.mimeType === "image/png" || candidate.reference.mimeType === "image/jpeg") return { referenceId: candidate.reference.referenceId, sha256: candidate.reference.sha256, mimeType: candidate.reference.mimeType, byteSize: candidate.reference.byteSize, width: candidate.reference.width, height: candidate.reference.height };
+      return undefined;
+    }))).filter((candidate): candidate is NonNullable<typeof candidate> => Boolean(candidate));
     const elapsedToFirstRead = handoffTrace?.elapsedSinceReceiptToFirstReadMs ?? (priorQueueItem?.dispatchReceipt ? Math.max(0, now() - priorQueueItem.dispatchReceipt.storedAt) : traceContext?.elapsedSinceReceiptToFirstReadMs ?? 0);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       let response: Injection | undefined;
       try {
         [response] = await deps.scripting.executeScript({ target: { tabId: currentTabId, documentIds: [currentDocumentId!] }, world: "MAIN", func: transitionVidsComposerFromPreviousInPage,
-          args: [{ prompt: item.rawJsonBody, promptSha256: item.contentHash, referenceId: item.reference.referenceId, referenceCandidates: batch.items.map((candidate) => ({ referenceId: candidate.reference.referenceId, sha256: candidate.reference.sha256, mimeType: candidate.reference.mimeType as "image/png" | "image/jpeg", byteSize: candidate.reference.byteSize, width: candidate.reference.width, height: candidate.reference.height })), referenceSha256: item.reference.sha256, referenceMimeType: item.reference.mimeType as "image/png" | "image/jpeg", referenceByteSize: item.reference.byteSize, referenceWidth: item.reference.width, referenceHeight: item.reference.height, timeoutMs: 2500, readinessDeadlineAt: traceContext?.readinessDeadlineAt, inspectOnly, phase, checkpointedOwnership: checkpointBound, traceContext: traceContext ? { ...traceContext, elapsedSinceReceiptToFirstReadMs: elapsedToFirstRead, ...(handoffTrace ? { priorTrace: handoffTrace } : {}) } : undefined }] });
+          args: [{ prompt: item.rawJsonBody, promptSha256: item.contentHash, referenceId: item.reference.referenceId, referenceCandidates, referenceSha256: upload?.sha256 ?? item.reference.sha256, referenceMimeType: upload?.mimeType ?? item.reference.mimeType as "image/png" | "image/jpeg", referenceByteSize: upload?.byteSize ?? item.reference.byteSize, referenceWidth: upload?.width ?? item.reference.width, referenceHeight: upload?.height ?? item.reference.height, timeoutMs: 2500, readinessDeadlineAt: traceContext?.readinessDeadlineAt, inspectOnly, phase, checkpointedOwnership: checkpointBound, traceContext: traceContext ? { ...traceContext, elapsedSinceReceiptToFirstReadMs: elapsedToFirstRead, ...(handoffTrace ? { priorTrace: handoffTrace } : {}) } : undefined }] });
       } catch { return { status: "blocked", reason: "vids_composer_transition_reply_uncertain", diagnostics: { stage: "injection", operationBound, attachmentBound, targetBound: true, documentBound: true, expectedPromptSha256: item.contentHash, expectedReferenceSha256: item.reference.sha256 } }; }
       if (response?.documentId !== currentDocumentId) return { status: "blocked", reason: "vids_document_changed_during_composer_transition", diagnostics: { stage: "binding", operationBound, attachmentBound, targetBound: true, documentBound: false, expectedPromptSha256: item.contentHash, expectedReferenceSha256: item.reference.sha256 } };
       pageResult = response.result as Awaited<ReturnType<typeof transitionVidsComposerFromPreviousInPage>> | undefined;

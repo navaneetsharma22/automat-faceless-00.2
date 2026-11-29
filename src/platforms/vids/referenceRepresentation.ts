@@ -77,17 +77,21 @@ export async function prepareVidsReferenceRepresentation(input: {
     const context = canvas.getContext("2d");
     if (!context) return { ok: false, reason: "vids_image_conversion_unavailable" };
     context.drawImage(bitmap, 0, 0);
-    let blob = await canvas.convertToBlob({ type: "image/png" });
-    let mimeType: "image/png" | "image/jpeg" = "image/png";
-    if (blob.size > MAX_REFERENCE_CAPTURE_BYTES) {
-      blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.92 });
-      mimeType = "image/jpeg";
-    }
-    if (blob.size < 1 || blob.size > MAX_REFERENCE_CAPTURE_BYTES || (mimeType === "image/png" && blob.type !== "image/png") || (mimeType === "image/jpeg" && blob.type !== "image/jpeg"))
+    // Animate accepts PNG/JPEG. WebP specifically remains PNG so its verified
+    // upload representation has an unambiguous format and preserves pixels.
+    const blob = await canvas.convertToBlob({ type: "image/png" });
+    const mimeType = "image/png" as const;
+    if (blob.size < 1 || blob.size > MAX_REFERENCE_CAPTURE_BYTES || blob.type !== mimeType)
       return { ok: false, reason: "vids_upload_representation_too_large" };
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const sha256 = await sha256Bytes(bytes);
-    if (bytes.byteLength !== blob.size) return { ok: false, reason: "vids_image_conversion_failed" };
+    if (bytes.byteLength !== blob.size || !signatureMatches(bytes, mimeType) || sha256 === input.sha256) return { ok: false, reason: "vids_image_conversion_failed" };
+    let encodedBitmap: ImageBitmap;
+    try { encodedBitmap = await createImageBitmap(new Blob([bytes.slice().buffer as ArrayBuffer], { type: mimeType }), { imageOrientation: "from-image" }); }
+    catch { return { ok: false, reason: "vids_image_conversion_failed" }; }
+    const outputMatches = encodedBitmap.width === width && encodedBitmap.height === height && encodedBitmap.width * encodedBitmap.height <= MAX_REFERENCE_CAPTURE_PIXELS;
+    encodedBitmap.close();
+    if (!outputMatches) return { ok: false, reason: "vids_image_conversion_failed" };
     return { ok: true, representation: { kind: "converted", sourceMimeType: input.mimeType, sourceSha256: input.sha256, sourceByteSize: input.byteSize,
       mimeType, sha256, byteSize: bytes.byteLength, width, height, bytes } };
   } catch {

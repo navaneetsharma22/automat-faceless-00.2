@@ -66,7 +66,8 @@ async function setup(options: {
     id: attachmentId, preparedBatchId, workspaceId: "workspace", itemId, shotId: "1", referenceId,
     assignmentVersion: 1, referenceSha256, mimeType: "image/png" as const, byteSize: png.length, width: 1, height: 1,
     tabId: 90, canonicalTarget, documentId, status: "attached" as const, createdAt: 2, updatedAt: 3,
-    uploadEvidence: { mechanism: "verified_document_file_input" as const, exactBytesSha256: referenceSha256, byteSize: png.length,
+    uploadRepresentation: { kind: "original" as const, sourceMimeType: "image/png" as const, sourceSha256: referenceSha256, sourceByteSize: png.length, mimeType: "image/png" as const, sha256: referenceSha256, byteSize: png.length, width: 1, height: 1 },
+    uploadEvidence: { mechanism: "verified_document_file_input" as const, exactBytesSha256: referenceSha256, uploadRepresentationSha256: referenceSha256, byteSize: png.length, sourceMimeType: "image/png" as const, sourceByteSize: png.length, sourceWidth: 1, sourceHeight: 1,
       mimeType: "image/png" as const, fileInputCount: 1 as const, inputChangeDispatched: true as const, previewLoaded: true as const,
       previewWidth: 1, previewHeight: 1, removalControlPresent: true as const, uploadOperationId: "55555555-5555-4555-8555-555555555555", uploadedAt: 3 },
   };

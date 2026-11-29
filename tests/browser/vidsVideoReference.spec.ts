@@ -36,6 +36,90 @@ test("production Vids upload preserves portrait and landscape PNG/JPEG pixel ori
   }
 });
 
+test("production worker decodes a 286x512 WebP and creates a separately hashed PNG upload without changing orientation", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  const result = await page.evaluate(async () => {
+    const source = document.createElement("canvas"); source.width = 286; source.height = 512;
+    const context = source.getContext("2d")!; context.fillStyle = "#4b73c5"; context.fillRect(0, 0, 286, 512);
+    const webp = await new Promise<Blob>((resolve, reject) => source.toBlob((blob) => blob ? resolve(blob) : reject(new Error("webp encode unavailable")), "image/webp"));
+    if (webp.type !== "image/webp") throw new Error(`actual WebP unavailable: ${webp.type}`);
+    const sourceBytes = await webp.arrayBuffer();
+    const hash = async (bytes: ArrayBuffer) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((value) => value.toString(16).padStart(2, "0")).join("");
+    const sourceHash = await hash(sourceBytes);
+    const worker = new Worker("/tests/browser/fixtures/vidsReferencePreparationWorker.ts", { type: "module" });
+    const response = await new Promise<{ ok: boolean; metadata?: { kind: string; mimeType: string; sha256: string; byteSize: number; width: number; height: number; sourceSha256: string }; bytes?: ArrayBuffer; reason?: string }>((resolve, reject) => {
+      worker.onmessage = (event) => resolve(event.data); worker.onerror = (event) => reject(new Error(event.message));
+      worker.postMessage({ bytes: sourceBytes, mimeType: "image/webp", width: 286, height: 512, sha256: sourceHash }, [sourceBytes]);
+    });
+    worker.terminate();
+    if (!response.ok || !response.metadata || !response.bytes) throw new Error(`worker preparation failed: ${response.reason}`);
+    const metadata = response.metadata, bytes = new Uint8Array(response.bytes);
+    const signature = [...bytes.slice(0, 8)].join(",");
+    const decoded = await createImageBitmap(new Blob([bytes], { type: metadata.mimeType }));
+    const dimensions = { width: decoded.width, height: decoded.height }; decoded.close();
+    let binary = ""; for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    return { source: { type: webp.type, bytes: webp.size, signature: new TextDecoder().decode(new Uint8Array(await webp.arrayBuffer()).slice(0, 4)), width: 286, height: 512, hash: sourceHash }, output: { ...metadata, signature, dimensions, computedHash: await hash(response.bytes), bytes: bytes.length, base64: btoa(binary) } };
+  });
+  expect(result.source).toMatchObject({ type: "image/webp", signature: "RIFF", width: 286, height: 512 });
+  expect(result.output).toMatchObject({ kind: "converted", mimeType: "image/png", width: 286, height: 512, dimensions: { width: 286, height: 512 }, signature: "137,80,78,71,13,10,26,10", computedHash: result.output.sha256, sourceSha256: result.source.hash });
+  expect(result.output.sha256).not.toBe(result.source.hash);
+  expect(result.output.bytes).toBe(result.output.byteSize);
+  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button aria-label="Add image">Add image</button><input type="file" accept="image/png, image/jpeg"></section></aside>`);
+  await page.evaluate(() => { const panel = document.querySelector("[role=tabpanel]")!, input = panel.querySelector("input")!; input.addEventListener("change", () => { const preview = document.createElement("img"); preview.alt = "Uploaded image preview"; preview.src = URL.createObjectURL(input.files![0]!); const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(preview, remove); }); });
+  const upload = await page.evaluate(uploadVidsReferenceInPage, { base64: result.output.base64, mimeType: "image/png", byteSize: result.output.byteSize, width: 286, height: 512, sha256: result.output.sha256, timeoutMs: 3000 });
+  expect(upload).toMatchObject({ ok: true, previewLoaded: true, previewWidth: 286, previewHeight: 512 });
+});
+
+test("Add image Upload source menu selects only its owned Upload action and assigned input", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add" aria-label="Add image" aria-controls="source-menu">Add image</button></section></aside><div id="portal" role="menu" aria-labelledby="add" hidden><button role="menuitem">Drive</button><button role="menuitem">Photos</button><button role="menuitem">Upload</button></div>`);
+  expect(await page.evaluate(inspectVidsAiComposerInPage)).toMatchObject({ state: "ready", fileInputCount: 0, addImageCount: 1 });
+  await page.evaluate(() => {
+    const counts = { add: 0, drive: 0, photos: 0, upload: 0, input: 0 };
+    const panel = document.querySelector<HTMLElement>("[role=tabpanel]")!, add = document.querySelector<HTMLButtonElement>("#add")!, menu = document.querySelector<HTMLElement>("#portal")!;
+    add.addEventListener("click", () => { counts.add += 1; menu.hidden = false; });
+    const actions = [...menu.querySelectorAll("button")];
+    actions[0]!.addEventListener("click", () => { counts.drive += 1; }); actions[1]!.addEventListener("click", () => { counts.photos += 1; });
+    actions[2]!.addEventListener("click", () => { counts.upload += 1; const input = document.createElement("input"); input.type = "file"; input.accept = "image/png, image/jpeg"; input.hidden = true; input.addEventListener("click", () => { counts.input += 1; }); input.addEventListener("change", () => { const image = document.createElement("img"); image.alt = "Uploaded image preview"; image.src = URL.createObjectURL(input.files![0]!); const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(image, remove); }); panel.append(input); input.click(); menu.remove(); });
+    (window as unknown as { testCounts: typeof counts }).testCounts = counts;
+  });
+  const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 3000 });
+  expect(result).toMatchObject({ ok: true, previewWidth: 1, previewHeight: 1 });
+  const clickCounts = await page.evaluate(() => (window as unknown as { testCounts: { add: number; drive: number; photos: number; upload: number; input: number } }).testCounts);
+  expect(clickCounts).toMatchObject({ add: 1, drive: 0, photos: 0, upload: 1, input: 1 });
+});
+
+test("pre-open Upload menu is reused; missing or ambiguous Upload fails without choosing Drive or Photos", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  for (const actions of [[], ["Upload", "Upload"]]) {
+    await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add" aria-label="Add image" aria-controls="menu">Add image</button></section></aside><div role="menu" aria-labelledby="add">${actions.map((action) => `<button role="menuitem">${action}</button>`).join("")}<button role="menuitem">Drive</button><button role="menuitem">Photos</button></div>`);
+    await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].forEach((element) => element.addEventListener("click", () => { element.dataset.clicked = "true"; })));
+    const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 1000 });
+    expect(result).toMatchObject({ ok: false, reason: actions.length ? "upload_source_action_ambiguous" : "upload_source_action_missing" });
+    expect(await page.evaluate(() => [...document.querySelectorAll("[role=menuitem]")].filter((element) => (element as HTMLElement).dataset.clicked === "true").length)).toBe(0);
+  }
+});
+
+test("waits for a delayed portal Upload menu after Add image rerenders its control", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add" aria-label="Add image" aria-controls="delayed-menu">Add image</button></section></aside>`);
+  await page.evaluate(() => {
+    const add = document.querySelector<HTMLButtonElement>("#add")!, panel = document.querySelector<HTMLElement>("[role=tabpanel]")!;
+    add.addEventListener("click", () => {
+      const replacement = add.cloneNode(true) as HTMLButtonElement; add.replaceWith(replacement);
+      setTimeout(() => {
+        const menu = document.createElement("div"); menu.id = "delayed-menu"; menu.setAttribute("role", "menu"); menu.setAttribute("aria-labelledby", "add");
+        const upload = document.createElement("button"); upload.setAttribute("role", "menuitem"); upload.textContent = "Upload";
+        upload.addEventListener("click", () => { const fileInput = document.createElement("input"); fileInput.type = "file"; fileInput.accept = "image/png, image/jpeg"; fileInput.hidden = true; fileInput.addEventListener("click", () => fileInput.dataset.clicked = "true"); fileInput.addEventListener("change", () => { const preview = document.createElement("img"); preview.alt = "Uploaded image preview"; preview.src = URL.createObjectURL(fileInput.files![0]!); const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(preview, remove); }); panel.append(fileInput); fileInput.click(); });
+        menu.append(upload); document.body.append(menu);
+      }, 120);
+    });
+  });
+  const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 3000 });
+  expect(result).toMatchObject({ ok: true, previewWidth: 1, previewHeight: 1 });
+  expect(await page.locator("input[type=file]").getAttribute("data-clicked")).toBe("true");
+});
+
 test("production Vids file-input upload binds exact bytes and leaves prompt, settings, Generate and timeline untouched", async ({ page }) => {
   await page.goto("http://127.0.0.1:5173/");
   await page.setContent(`

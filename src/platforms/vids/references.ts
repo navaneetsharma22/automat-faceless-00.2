@@ -34,7 +34,7 @@ export async function uploadVidsReferenceInPage(input: {
     if (aria) return aria;
     const labelled = element.getAttribute("aria-labelledby")?.trim();
     if (labelled) return labelled.split(/\s+/).map((id) => document.getElementById(id)?.textContent?.trim() ?? "").join(" ").trim();
-    return element.getAttribute("title")?.trim() ?? "";
+    return element.getAttribute("title")?.trim() ?? element.textContent?.trim().replace(/\s+/g, " ") ?? "";
   };
   const sidebars = [...document.querySelectorAll<HTMLElement>("[role='complementary']")].filter(visible).filter((element) => name(element) === "AI video clip");
   if (sidebars.length !== 1) return { ok: false, reason: sidebars.length ? "ai_sidebar_ambiguous" : "ai_sidebar_missing", href };
@@ -48,8 +48,52 @@ export async function uploadVidsReferenceInPage(input: {
   if (previews.length) return { ok: false, reason: previews.length === 1 ? "existing_preview_unbound" : "preview_ambiguous", href };
   const inputs = [...panel.querySelectorAll<HTMLInputElement>("input[type='file']")];
   const addButtons = [...panel.querySelectorAll<HTMLButtonElement>("button")].filter(visible).filter((button) => name(button) === "Add image");
-  if (inputs.length !== 1 || addButtons.length !== 1) return { ok: false, reason: inputs.length > 1 || addButtons.length > 1 ? "image_input_ambiguous" : "image_input_unavailable", href };
-  const fileInput = inputs[0]!;
+  if (inputs.length > 1 || addButtons.length !== 1) return { ok: false, reason: inputs.length > 1 || addButtons.length > 1 ? "image_input_ambiguous" : "image_input_unavailable", href };
+  let fileInput = inputs[0];
+  if (!fileInput) {
+    const addButton = addButtons[0]!;
+    if (!addButton.id) addButton.id = `vids-add-image-${crypto.randomUUID()}`;
+    const associatedMenus = () => {
+      const controlledIds = (addButton.getAttribute("aria-controls") ?? "").split(/\s+/).filter(Boolean);
+      const byControl = controlledIds.flatMap((id) => { const element = document.getElementById(id); return element ? [element] : []; });
+      const byLabel = [...document.querySelectorAll<HTMLElement>("[role='menu'],[role='listbox'],[role='dialog']")]
+        .filter((element) => (element.getAttribute("aria-labelledby") ?? "").split(/\s+/).includes(addButton.id));
+      const inPanel = addButton.getAttribute("aria-haspopup") && addButton.getAttribute("aria-haspopup") !== "false"
+        ? [...panel.querySelectorAll<HTMLElement>("[role='menu'],[role='listbox'],[role='dialog']")].filter(visible)
+        : [];
+      return [...new Set([...byControl, ...byLabel, ...inPanel])].filter(visible);
+    };
+    const uploadActions = (menus: Element[]) => menus.flatMap((menu) => [...menu.querySelectorAll<HTMLElement>("button,[role='menuitem'],[role='option']")]
+      .filter(visible).filter((element) => name(element) === "Upload"));
+    let menus = associatedMenus();
+    if (!menus.length) {
+      try { addButton.click(); } catch { return { ok: false, reason: "upload_source_menu_open_failed", href }; }
+      const menuDeadline = Date.now() + Math.max(1_000, Math.min(input.timeoutMs, 30_000));
+      while (Date.now() < menuDeadline && !menus.length) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        menus = associatedMenus();
+      }
+    }
+    if (!menus.length) return { ok: false, reason: "upload_source_menu_unavailable", href };
+    const actions = uploadActions(menus);
+    if (actions.length !== 1) return { ok: false, reason: actions.length ? "upload_source_action_ambiguous" : "upload_source_action_missing", href };
+    const initialInputs = new Set([...document.querySelectorAll<HTMLInputElement>("input[type='file']")]);
+    const clickedInputs = new Set<HTMLInputElement>();
+    const captureInputClick = (event: Event) => { if (event.target instanceof HTMLInputElement && event.target.type === "file") clickedInputs.add(event.target); };
+    document.addEventListener("click", captureInputClick, true);
+    try { actions[0]!.click(); } catch { document.removeEventListener("click", captureInputClick, true); return { ok: false, reason: "upload_source_action_failed", href }; }
+    const inputDeadline = Date.now() + Math.max(1_000, Math.min(input.timeoutMs, 30_000));
+    while (Date.now() < inputDeadline) {
+      const local = [...panel.querySelectorAll<HTMLInputElement>("input[type='file']")];
+      const created = [...document.querySelectorAll<HTMLInputElement>("input[type='file']")].filter((candidate) => !initialInputs.has(candidate));
+      const candidates = [...new Set([...clickedInputs, ...(local.length ? local : created)])].filter((candidate) => candidate.isConnected);
+      if (candidates.length > 1) { document.removeEventListener("click", captureInputClick, true); return { ok: false, reason: "image_input_ambiguous", href }; }
+      if (candidates.length === 1) { fileInput = candidates[0]!; break; }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    document.removeEventListener("click", captureInputClick, true);
+    if (!fileInput) return { ok: false, reason: "image_input_unavailable", href };
+  }
   const accepted = fileInput.accept.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean).sort().join(",");
   if (fileInput.multiple || accepted !== "image/jpeg,image/png" || !["image/png", "image/jpeg"].includes(input.mimeType) || input.byteSize < 1 || input.byteSize > 12 * 1024 * 1024) return { ok: false, reason: "image_input_contract_unsupported", href };
   let bytes: Uint8Array;

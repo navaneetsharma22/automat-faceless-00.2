@@ -111,6 +111,24 @@ export function createVidsVideoAttachmentHandler(deps: {
     return { referenceId: reference.referenceId, sha256: reference.sha256, mimeType: reference.mimeType, byteSize: bytes.byteLength, base64: btoa(binary) };
   }
 
+  async function preflight(preparedBatchId: string, itemId: string) {
+    const parsedBatch = PreparedVideoBatchRecordSchema.safeParse(await deps.repositories.getPreparedVideoBatchById(preparedBatchId));
+    if (!parsedBatch.success || parsedBatch.data.destination !== "Vids") return { ok: false as const, reason: "prepared_vids_batch_required" };
+    const batch = parsedBatch.data;
+    const item = batch.items.find((candidate) => candidate.itemId === itemId);
+    if (!item) return { ok: false as const, reason: "prepared_vids_item_missing" };
+    const pinned = await deps.repositories.getReferenceById(item.reference.referenceId);
+    if (!pinned || !ReferenceAssignmentRecordSchema.safeParse(pinned).success || pinned.referenceId !== item.reference.referenceId || pinned.assignmentVersion !== item.reference.assignmentVersion || pinned.workspaceId !== batch.workspaceId || pinned.batchId !== batch.imageSourceBatchId || pinned.batchSourceHash !== batch.imageSourceBatchHash || pinned.shotId !== item.canonicalShotId || pinned.sha256 !== item.reference.sha256 || pinned.mimeType !== item.reference.mimeType || pinned.byteSize !== item.reference.byteSize || pinned.width !== item.reference.width || pinned.height !== item.reference.height)
+      return { ok: false as const, reason: "prepared_reference_binding_mismatch" };
+    let bytes: Uint8Array;
+    try { bytes = new Uint8Array(await pinned.bytes.arrayBuffer()); } catch { return { ok: false as const, reason: "reference_bytes_unavailable" }; }
+    if (bytes.byteLength !== pinned.byteSize || await sha256Bytes(bytes) !== pinned.sha256) return { ok: false as const, reason: "reference_bytes_integrity_failed" };
+    const prepared = await prepareVidsReferenceRepresentation({ bytes, mimeType: pinned.mimeType, byteSize: pinned.byteSize, width: pinned.width, height: pinned.height, sha256: pinned.sha256 });
+    if (!prepared.ok) return { ok: false as const, reason: prepared.reason };
+    const rep = prepared.representation;
+    return { ok: true as const, referenceId: pinned.referenceId, assignmentVersion: pinned.assignmentVersion, sourceSha256: pinned.sha256, uploadRepresentationSha256: rep.sha256, mimeType: rep.mimeType, byteSize: rep.byteSize, width: rep.width, height: rep.height };
+  }
+
   async function attach(preparedBatchId: string, itemId: string, fromQueue = false): Promise<BoundedFailure> {
     const existingQueue = await deps.repositories.getVidsVideoQueue(`vids-video:${preparedBatchId}`);
     if (existingQueue && !fromQueue) return resultError("vids_queue_owns_prepared_batch");
@@ -228,5 +246,5 @@ export function createVidsVideoAttachmentHandler(deps: {
     }
   }
 
-  return { attach, get, getPreview };
+  return { attach, get, getPreview, preflight };
 }

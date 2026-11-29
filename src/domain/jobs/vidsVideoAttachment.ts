@@ -40,7 +40,7 @@ export const VidsVideoAttachmentOperationSchema = z.object({
     uploadRepresentationSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     byteSize: z.number().int().positive().max(MAX_REFERENCE_CAPTURE_BYTES),
     mimeType: z.enum(["image/png", "image/jpeg"]),
-    sourceMimeType,
+    sourceMimeType: sourceMimeType.optional(),
     sourceByteSize: z.number().int().positive().max(MAX_REFERENCE_CAPTURE_BYTES).optional(),
     sourceWidth: z.number().int().positive().max(MAX_REFERENCE_CAPTURE_PIXELS).optional(),
     sourceHeight: z.number().int().positive().max(MAX_REFERENCE_CAPTURE_PIXELS).optional(),

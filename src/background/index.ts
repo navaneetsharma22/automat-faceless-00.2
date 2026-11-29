@@ -207,6 +207,7 @@ const vidsVideoQueue = createVidsVideoQueueHandler({
   revalidate: () => connectionLifecycle.revalidate("Vids", false),
   attach: (preparedBatchId, itemId, fromQueue) => vidsVideoAttachment.attach(preparedBatchId, itemId, fromQueue),
   getAttachment: (preparedBatchId, itemId) => vidsVideoAttachment.get(preparedBatchId, itemId),
+    preflightAttachment: (preparedBatchId, itemId) => vidsVideoAttachment.preflight(preparedBatchId, itemId),
   generate: (preparedBatchId, itemId, fromQueue) => vidsVideoGenerate.generateOnce(preparedBatchId, itemId, fromQueue),
   getGeneration: (preparedBatchId, itemId) => vidsVideoGenerate.get(preparedBatchId, itemId),
   transitionFromPrevious: (preparedBatchId, itemId, inspectOnly, nextItemId, checkpointedOwnership, phase, traceContext) => vidsVideoGenerate.transitionFromPrevious(preparedBatchId, itemId, inspectOnly, nextItemId, checkpointedOwnership, phase, traceContext) as Promise<{ status: "ready" | "blocked"; reason?: string; diagnostics?: unknown }>,

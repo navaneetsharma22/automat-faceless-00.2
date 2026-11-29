@@ -3667,7 +3667,8 @@ export class ExtensionRepositories {
       if (queue && (!queueOwned || queue.state !== "checking_generate")) return false;
       if (!queue && queueOwned) return false;
       const attachment = await this.tables.vidsVideoAttachmentOperations.get(expectedAttachment.id);
-      if (!attachment || JSON.stringify(attachment) !== JSON.stringify(expectedAttachment) || attachment.status !== "attached") return false;
+      if (!attachment || JSON.stringify(attachment) !== JSON.stringify(expectedAttachment) || attachment.status !== "attached" ||
+          operation.uploadRepresentationSha256 !== (attachment.uploadRepresentation?.sha256 ?? attachment.uploadEvidence?.uploadRepresentationSha256)) return false;
       if (await this.tables.vidsVideoGenerationOperations.get(operation.id)) return false;
       await this.tables.vidsVideoGenerationOperations.add(operation);
       const saved = await this.tables.vidsVideoGenerationOperations.get(operation.id);
@@ -3699,7 +3700,8 @@ export class ExtensionRepositories {
           !current.preActivationRecovery || !operation.preActivationRecovery ||
           canonical(current.preActivationRecovery) !== canonical(operation.preActivationRecovery) ||
           operation.id !== current.id || operation.preparedBatchId !== current.preparedBatchId || operation.itemId !== current.itemId ||
-          !attachment || canonical(attachment) !== canonical(expectedAttachment) || attachment.status !== "attached") return false;
+          !attachment || canonical(attachment) !== canonical(expectedAttachment) || attachment.status !== "attached" ||
+          operation.uploadRepresentationSha256 !== (attachment.uploadRepresentation?.sha256 ?? attachment.uploadEvidence?.uploadRepresentationSha256)) return false;
       await this.tables.vidsVideoGenerationOperations.put(operation);
       const saved = await this.tables.vidsVideoGenerationOperations.get(operation.id);
       if (!saved || canonical(saved) !== canonical(operation)) throw new Error("vids_video_generation_retry_persistence_failed");

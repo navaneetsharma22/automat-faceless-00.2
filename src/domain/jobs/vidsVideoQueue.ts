@@ -80,6 +80,9 @@ export const VidsCleanupDiagnosticsSchema = z.object({
 export type VidsCleanupDiagnostics = z.infer<typeof VidsCleanupDiagnosticsSchema>;
 export const VidsResumeRecoveryEvidenceSchema = z.object({
   priorReason: z.string().regex(/^[a-z0-9_]{1,64}$/), verifiedAt: z.number().finite().nonnegative(),
+  referenceId: z.string().uuid().optional(), assignmentVersion: z.number().int().positive().optional(), sourceSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  uploadRepresentationSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(), uploadMimeType: z.enum(["image/png", "image/jpeg"]).optional(),
+  uploadByteSize: z.number().int().positive().max(12 * 1024 * 1024).optional(), uploadWidth: z.number().int().positive().max(40_000_000).optional(), uploadHeight: z.number().int().positive().max(40_000_000).optional(),
 }).strict();
 export type VidsVideoQueueItem = {
   itemId: string; order: number; shotId: string; referenceId: string; referenceSha256: string; promptHash: string;

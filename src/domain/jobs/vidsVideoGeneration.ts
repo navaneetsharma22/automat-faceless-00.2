@@ -9,6 +9,7 @@ export const VidsVideoGenerationOperationSchema = z.object({
   promptHash: z.string().regex(/^[0-9a-f]{64}$/),
   referenceId: z.string().uuid(),
   referenceSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  uploadRepresentationSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   preIntentReferenceProofSource: z.enum(["selected_file_sha256", "preview_blob_sha256"]).optional(),
   activationReferenceProofSource: z.enum(["selected_file_sha256", "preview_blob_sha256"]).optional(),
   tabId: z.number().int().nonnegative(),

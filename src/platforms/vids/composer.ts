@@ -51,7 +51,10 @@ export function inspectVidsAiComposerInPage(): VidsComposerInspection {
     const preview = previews[0]!;
     return { ...result, state: "existing_preview_unbound", reason: previews.length === 1 ? "existing_preview_unbound" : "preview_ambiguous", previewLoaded: preview.complete && preview.naturalWidth > 0 && preview.naturalHeight > 0, previewWidth: preview.naturalWidth, previewHeight: preview.naturalHeight };
   }
-  if (fileInputs.length !== 1 || addImage.length !== 1) return { ...result, state: "missing", reason: fileInputs.length > 1 || addImage.length > 1 ? "image_input_ambiguous" : "image_input_unavailable" };
+  if (addImage.length !== 1 || fileInputs.length > 1) return { ...result, state: fileInputs.length > 1 || addImage.length > 1 ? "ambiguous" : "missing", reason: fileInputs.length > 1 || addImage.length > 1 ? "image_input_ambiguous" : "image_input_unavailable" };
+  // Animate may expose its owned Add image source menu before creating the
+  // actual file input. That is a valid, reviewable pre-upload composer state.
+  if (fileInputs.length === 0) return { ...result, state: "ready" };
   const input = fileInputs[0]!;
   const accept = input.accept.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean).sort();
   if (input.multiple || accept.join(",") !== "image/jpeg,image/png") return { ...result, state: "missing", reason: "image_input_contract_unsupported" };
