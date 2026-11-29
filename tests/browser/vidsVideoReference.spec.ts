@@ -123,6 +123,80 @@ test("Animate Add image role=group binds Upload to its own input among three sou
   expect(await page.evaluate(() => (window as unknown as { testCounts: Record<string, number> }).testCounts)).toEqual({ drive: 0, photos: 0, upload: 2, driveInput: 0, photosInput: 0, uploadInput: 2, inputEvents: 2, changeEvents: 2 });
 });
 
+test("popup teardown without a replacement input is distinguished and never delivers file events", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add-teardown" aria-label="Add image" aria-haspopup="dialog" aria-expanded="true">Add image</button><div role="group" aria-labelledby="add-teardown"><div><button aria-label="Drive">Drive</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Photos">Photos</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Upload">Upload</button><input id="upload-source-input" type="file" accept="image/png, image/jpeg" hidden></div></div></section></aside>`);
+  await page.evaluate(() => {
+    const group = document.querySelector<HTMLElement>("[role=group]")!, input = document.querySelector<HTMLInputElement>("#upload-source-input")!;
+    const counters = { upload: 0, drive: 0, photos: 0, inputClicks: 0, inputEvents: 0, changeEvents: 0 };
+    input.addEventListener("click", () => { counters.inputClicks += 1; });
+    input.addEventListener("input", () => { counters.inputEvents += 1; }); input.addEventListener("change", () => { counters.changeEvents += 1; });
+    group.querySelector<HTMLButtonElement>("[aria-label=Upload]")!.addEventListener("click", () => { counters.upload += 1; input.click(); group.remove(); });
+    group.querySelector<HTMLButtonElement>("[aria-label=Drive]")!.addEventListener("click", () => { counters.drive += 1; });
+    group.querySelector<HTMLButtonElement>("[aria-label=Photos]")!.addEventListener("click", () => { counters.photos += 1; });
+    (window as unknown as { lifecycleCounters: typeof counters }).lifecycleCounters = counters;
+    (window as unknown as { removedSourceInput: HTMLInputElement }).removedSourceInput = input;
+  });
+  const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 1000 });
+  expect(result).toMatchObject({ ok: false, reason: "upload_file_input_unavailable" });
+  expect(result.submitted).toBeUndefined();
+  expect(await page.evaluate(() => (window as unknown as { lifecycleCounters: Record<string, number> }).lifecycleCounters)).toEqual({ upload: 1, drive: 0, photos: 0, inputClicks: 1, inputEvents: 0, changeEvents: 0 });
+  expect(await page.evaluate(() => (window as unknown as { removedSourceInput: HTMLInputElement }).removedSourceInput.files?.length)).toBe(0);
+});
+
+test("popup teardown accepts only the unique new input inserted in the active Animate panel", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add-replace-input" aria-label="Add image" aria-haspopup="dialog" aria-expanded="true">Add image</button><div role="group" aria-labelledby="add-replace-input"><div><button aria-label="Drive">Drive</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Photos">Photos</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Upload">Upload</button><input id="upload-source-input" type="file" accept="image/png, image/jpeg" hidden></div></div></section></aside>`);
+  await page.evaluate(() => {
+    const panel = document.querySelector<HTMLElement>("[role=tabpanel]")!, group = document.querySelector<HTMLElement>("[role=group]")!, oldInput = document.querySelector<HTMLInputElement>("#upload-source-input")!;
+    const counters = { upload: 0, oldClicks: 0, replacementInput: 0, inputEvents: 0, changeEvents: 0, assignedBytes: 0 };
+    oldInput.addEventListener("click", () => { counters.oldClicks += 1; });
+    group.querySelector<HTMLButtonElement>("[aria-label=Upload]")!.addEventListener("click", () => {
+      counters.upload += 1; oldInput.click(); group.remove();
+      setTimeout(() => {
+        const replacement = document.createElement("input"); replacement.type = "file"; replacement.accept = "image/png, image/jpeg"; replacement.hidden = true; replacement.dataset.replacement = "yes";
+        replacement.addEventListener("input", () => { counters.inputEvents += 1; }); replacement.addEventListener("change", () => { counters.changeEvents += 1; counters.assignedBytes = replacement.files?.[0]?.size ?? 0; const preview = document.createElement("img"); preview.alt = "Uploaded image preview"; preview.src = URL.createObjectURL(replacement.files![0]!); const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(preview, remove); });
+        panel.append(replacement); counters.replacementInput += 1;
+      }, 40);
+    });
+    (window as unknown as { lifecycleCounters: typeof counters }).lifecycleCounters = counters;
+  });
+  const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 2500 });
+  expect(result).toMatchObject({ ok: true, submitted: true, previewWidth: 1, previewHeight: 1 });
+  expect(await page.evaluate(() => (window as unknown as { lifecycleCounters: Record<string, number> }).lifecycleCounters)).toEqual({ upload: 1, oldClicks: 1, replacementInput: 1, inputEvents: 1, changeEvents: 1, assignedBytes: bytes.length });
+});
+
+test("missing or ambiguous replacement inputs fail without assigning or dispatching file events", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  for (const replacementCount of [0, 2]) {
+    await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add-no-replacement-${replacementCount}" aria-label="Add image" aria-haspopup="dialog" aria-expanded="true">Add image</button><div role="group" aria-labelledby="add-no-replacement-${replacementCount}"><div><button aria-label="Drive">Drive</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Photos">Photos</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Upload">Upload</button><input type="file" accept="image/png, image/jpeg" hidden></div></div></section></aside>`);
+    await page.evaluate((replacementCount) => {
+      const group = document.querySelector<HTMLElement>("[role=group]")!, counters = { upload: 0, inputEvents: 0, changeEvents: 0 };
+      group.querySelector<HTMLButtonElement>("[aria-label=Upload]")!.addEventListener("click", () => {
+        counters.upload += 1; group.querySelector<HTMLButtonElement>("[aria-label=Upload]")!.parentElement!.querySelector<HTMLInputElement>("input")!.click(); group.remove();
+        for (let i = 0; i < replacementCount; i += 1) {
+          const replacement = document.createElement("input"); replacement.type = "file"; replacement.accept = "image/png, image/jpeg"; replacement.hidden = true;
+          replacement.addEventListener("input", () => { counters.inputEvents += 1; }); replacement.addEventListener("change", () => { counters.changeEvents += 1; }); document.querySelector("[role=tabpanel]")!.append(replacement);
+        }
+      });
+      (window as unknown as { lifecycleCounters: typeof counters }).lifecycleCounters = counters;
+    }, replacementCount);
+    const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 1000 });
+    expect(result).toMatchObject({ ok: false, reason: replacementCount === 0 ? "upload_file_input_unavailable" : "image_input_ambiguous" });
+    expect(await page.evaluate(() => (window as unknown as { lifecycleCounters: Record<string, number> }).lifecycleCounters)).toEqual({ upload: 1, inputEvents: 0, changeEvents: 0 });
+    expect(await page.locator("input[type=file]").evaluateAll((inputs) => inputs.reduce((sum, input) => sum + ((input as HTMLInputElement).files?.length ?? 0), 0))).toBe(0);
+  }
+});
+
+test("missing or replaced Add image control has a distinct bounded diagnostic", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate" style="min-height:40px">Composer</section></aside>`);
+  expect(await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 1000 })).toMatchObject({ ok: false, reason: "add_image_button_unavailable" });
+  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate" style="min-height:40px"><button id="add-removed" aria-label="Add image">Add image</button></section></aside>`);
+  await page.evaluate(() => document.querySelector("#add-removed")!.addEventListener("click", (event) => (event.currentTarget as Element).remove()));
+  expect(await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 1000 })).toMatchObject({ ok: false, reason: "add_image_button_replaced_or_missing" });
+});
+
 test("actual role=group structure rejects missing or ambiguous Upload actions without selecting other sources", async ({ page }) => {
   await page.goto("http://127.0.0.1:5173/");
   for (const uploadCount of [0, 2]) {

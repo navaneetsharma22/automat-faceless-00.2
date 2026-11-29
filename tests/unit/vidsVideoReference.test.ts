@@ -32,6 +32,7 @@ async function setup(options: {
   inspectionState?: "ready" | "existing_preview_unbound" | "missing" | "ambiguous";
   uploadThrows?: boolean;
   uploadSuccess?: boolean;
+  uploadFailureReason?: string;
   changePinnedBytes?: boolean;
   wrongAssignmentReference?: boolean;
   changeTargetAfterUpload?: boolean;
@@ -79,7 +80,7 @@ async function setup(options: {
       if (transferred.length !== png.length || await sha256Bytes(transferred) !== payload.sha256 || payload.byteSize !== png.length || payload.mimeType !== "image/png") throw new Error("exact_file_payload_mismatch");
       if (options.uploadThrows) throw new Error("injected_reply_lost");
       if (options.changeTargetAfterUpload) await database.selectedTargets.put({ ...target, verificationBinding: { ...target.verificationBinding, documentId: "replaced-document" } });
-      return [{ documentId, result: { ok: options.uploadSuccess !== false, submitted: true, href: canonicalTarget, previewLoaded: true, previewWidth: 1, previewHeight: 1, removalControlPresent: true, ...(options.uploadSuccess === false ? { reason: "uploaded_preview_timeout" } : {}) } }];
+      return [{ documentId, result: { ok: options.uploadSuccess !== false, submitted: true, href: canonicalTarget, previewLoaded: true, previewWidth: 1, previewHeight: 1, removalControlPresent: true, ...(options.uploadSuccess === false ? { reason: options.uploadFailureReason ?? "uploaded_preview_timeout" } : {}) } }];
     }),
   };
   const handler = createVidsVideoAttachmentHandler({
@@ -321,6 +322,18 @@ describe("P10.1 Google Vids prepared reference attachment", () => {
     expect(result.status).toBe("uncertain");
     expect(result.reason).toBe("uploaded_preview_timeout");
     expect((await fixture.repositories.getVidsVideoAttachmentOperation((result.operation as { id: string }).id))?.status).toBe("uncertain");
+  });
+
+  it("keeps the post-Upload input lifecycle failure uncertain and never retries it", async () => {
+    const fixture = await setup({ uploadSuccess: false, uploadFailureReason: "upload_file_input_unavailable" });
+    const first = await fixture.handler.attach(batchId, itemId);
+    expect(first).toMatchObject({ status: "uncertain", reason: "upload_file_input_unavailable" });
+    const operation = first.operation as { id: string };
+    expect(await fixture.repositories.getVidsVideoAttachmentOperation(operation.id)).toMatchObject({ status: "uncertain", failureStage: "upload", reason: "upload_file_input_unavailable" });
+    const restarted = createVidsVideoAttachmentHandler({ repositories: fixture.repositories, scripting: fixture.scripting, getTab: async (tabId) => ({ id: tabId, url: canonicalTarget }), revalidate: async () => undefined });
+    const second = await restarted.attach(batchId, itemId);
+    expect(second).toMatchObject({ status: "uncertain", reason: "upload_file_input_unavailable" });
+    expect(fixture.scripting.executeScript).toHaveBeenCalledTimes(2);
   });
 
   it("retains uncertain evidence when the selected Vids document changes before persistence", async () => {
