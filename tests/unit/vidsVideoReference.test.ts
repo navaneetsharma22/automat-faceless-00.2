@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BUILD_ID, PROTOCOL_VERSION } from "../../src/shared/buildInfo";
 import { CONNECTOR_PROTOCOL_VERSION } from "../../src/platforms/shared/contracts";
 import { createVidsVideoAttachmentHandler } from "../../src/background/handlers/vidsVideoAttachment";
+import { createVidsVideoQueueHandler } from "../../src/background/handlers/vidsVideoQueue";
 import { inspectVidsAiComposerInPage } from "../../src/platforms/vids/composer";
 import { sha256Bytes } from "../../src/domain/media/references";
 import { ExtensionRepositories } from "../../src/storage/repositories";
@@ -35,6 +36,7 @@ async function setup(options: {
   wrongAssignmentReference?: boolean;
   changeTargetAfterUpload?: boolean;
 } = {}) {
+  vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 1, height: 1, close: vi.fn() })));
   const database = createMemoryRepositoryDatabase();
   const repositories = new ExtensionRepositories(database, () => 1000);
   const sha256 = await sha256Bytes(options.changePinnedBytes ? Uint8Array.from([...png, 0]) : png);
@@ -88,7 +90,7 @@ async function setup(options: {
 }
 
 describe("P10.1 Google Vids prepared reference attachment", () => {
-  afterEach(() => { document.body.innerHTML = ""; });
+  afterEach(() => { document.body.innerHTML = ""; vi.unstubAllGlobals(); });
 
   it("uses the existing single Vids batch settings confirmation with the requested wording", () => {
     const html = renderToStaticMarkup(createElement(SettingsConfirmation, { id: "vids-confirm", provider: "Vids", checked: true, onChange: () => undefined, contextLabel: "this batch" }));
@@ -327,5 +329,51 @@ describe("P10.1 Google Vids prepared reference attachment", () => {
     expect(result.status).toBe("uncertain");
     expect(result.reason).toBe("vids_target_changed_after_upload");
     expect((await fixture.repositories.getVidsVideoAttachmentOperation((result.operation as { id: string }).id))?.status).toBe("uncertain");
+  });
+
+  it("allows repeated Resume only while the specific old preflight failure still has no durable attachment or generation attempt", async () => {
+    const fixture = await setup();
+    const rawJsonBody = '{"shot_id":"1","prompt_type":"video","prompt":"keep exact"}';
+    const promptHash = await sha256Hex(rawJsonBody);
+    const prepared = { ...fixture.prepared, videoSourceText: rawJsonBody, videoSourceHash: await sha256Hex(rawJsonBody), items: fixture.prepared.items.map((item) => ({ ...item, rawJsonBody, contentHash: promptHash, sourceSpan: { start: 0, end: rawJsonBody.length } })) };
+    await fixture.database.preparedVideoBatches.put(prepared);
+    const queueId = `vids-video:${batchId}`;
+    const queueRecord = {
+      queueId, preparedBatchId: batchId, state: "paused" as const,
+      items: [{ itemId, order: 0, shotId: "1", referenceId, referenceSha256: fixture.sha256, promptHash, state: "blocked" as const, reason: "reference_format_or_limits_unsupported" }],
+      revision: 1, createdAt: 1, updatedAt: 1, lastDispatchAt: null, cooldownDeadlineAt: null,
+      readinessDeadlineAt: null, readinessStartedAt: null, nextActionAt: null, pauseReason: "reference_format_or_limits_unsupported", runId: "resume-run-1",
+    };
+    await fixture.database.vidsVideoQueues.put(queueRecord);
+    const attach = vi.fn(async () => ({ status: "not_started", reason: "reference_format_or_limits_unsupported" }));
+    const generate = vi.fn(async () => ({ status: "not_started", reason: "not_reached" }));
+    const handler = createVidsVideoQueueHandler({
+      repositories: fixture.repositories, alarms: { create: vi.fn(async () => undefined), clear: vi.fn(async () => true) },
+      attach, getAttachment: vi.fn(async () => ({ status: "not_started" })), generate,
+      getGeneration: vi.fn(async () => ({ status: "not_started" })),
+      transitionFromPrevious: vi.fn(async () => ({ status: "ready" as const })), now: () => 2_000, makeRunId: () => "resume-run-next",
+    });
+
+    const resumed = await handler.resume(batchId, 1);
+    await vi.waitFor(() => expect(attach).toHaveBeenCalledTimes(1));
+    await vi.waitFor(async () => expect((await handler.get(batchId))?.state).toBe("paused"));
+    const blockedAgain = await handler.get(batchId);
+    expect(blockedAgain?.items[0]).toMatchObject({ state: "blocked", reason: "reference_format_or_limits_unsupported", resumeRecoveryEvidence: { priorReason: "reference_format_or_limits_unsupported" } });
+
+    const resumedAgain = await handler.resume(batchId, blockedAgain!.revision);
+    await vi.waitFor(() => expect(attach).toHaveBeenCalledTimes(2));
+    await vi.waitFor(async () => expect((await handler.get(batchId))?.state).toBe("paused"));
+    expect(resumed.state).toBe("ready");
+    expect(resumedAgain.state).toBe("ready");
+    expect(generate).not.toHaveBeenCalled();
+    const pairKey = `${batchId}\u0000${itemId}`;
+    const attachmentId = `vids:${await sha256Hex(pairKey)}`;
+    const generationId = `vids-generation:${await sha256Hex(pairKey)}`;
+    expect(await fixture.repositories.getVidsVideoAttachmentOperation(attachmentId)).toBeUndefined();
+    expect(await fixture.repositories.getVidsVideoGenerationOperation(generationId)).toBeUndefined();
+    await fixture.database.vidsVideoAttachmentOperations.put({ id: attachmentId, preparedBatchId: batchId, workspaceId: "workspace-1", itemId, shotId: "1", referenceId, assignmentVersion: 1, referenceSha256: fixture.sha256, mimeType: "image/png", byteSize: png.length, width: 1, height: 1, tabId: 90, canonicalTarget, documentId, status: "uncertain", failureStage: "upload", reason: "vids_upload_delivery_uncertain", createdAt: 2_000, updatedAt: 2_000 });
+    const withUncertainRecord = await handler.get(batchId);
+    await expect(handler.resume(batchId, withUncertainRecord!.revision)).rejects.toThrow("vids_attachment_attempt_requires_review");
+    expect(generate).not.toHaveBeenCalled();
   });
 });

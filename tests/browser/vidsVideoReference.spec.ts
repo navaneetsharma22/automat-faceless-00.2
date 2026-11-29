@@ -7,6 +7,35 @@ const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOo1
 const bytes = Uint8Array.from(atob(pngBase64), (value) => value.charCodeAt(0));
 const sha256 = await sha256Bytes(bytes);
 
+test("production Vids upload preserves portrait and landscape PNG/JPEG pixel orientation", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  for (const { width, height, mimeType } of [
+    { width: 1080, height: 1920, mimeType: "image/png" },
+    { width: 1080, height: 1920, mimeType: "image/jpeg" },
+    { width: 1920, height: 1080, mimeType: "image/png" },
+    { width: 1920, height: 1080, mimeType: "image/jpeg" },
+  ]) {
+    await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button aria-label="Add image">Add image</button><input type="file" accept="image/png, image/jpeg"></section></aside>`);
+    await page.evaluate(() => {
+      const panel = document.querySelector("[role=tabpanel]")!;
+      panel.querySelector("input")!.addEventListener("change", () => {
+        const image = document.createElement("img"); image.alt = "Uploaded image preview"; image.src = URL.createObjectURL(panel.querySelector<HTMLInputElement>("input")!.files![0]!);
+        const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(image, remove);
+      });
+    });
+    const dataUrl = await page.evaluate(({ width, height, mimeType }) => {
+      const canvas = document.createElement("canvas"); canvas.width = width; canvas.height = height;
+      const context = canvas.getContext("2d")!; context.fillStyle = "#d42"; context.fillRect(0, 0, width, height);
+      return canvas.toDataURL(mimeType);
+    }, { width, height, mimeType });
+    const payloadBase64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
+    const payloadBytes = Uint8Array.from(atob(payloadBase64), (value) => value.charCodeAt(0));
+    const payloadHash = await sha256Bytes(payloadBytes);
+    const result = await page.evaluate(uploadVidsReferenceInPage, { base64: payloadBase64, mimeType, byteSize: payloadBytes.length, width, height, sha256: payloadHash, timeoutMs: 3000 });
+    expect(result).toMatchObject({ ok: true, previewWidth: width, previewHeight: height });
+  }
+});
+
 test("production Vids file-input upload binds exact bytes and leaves prompt, settings, Generate and timeline untouched", async ({ page }) => {
   await page.goto("http://127.0.0.1:5173/");
   await page.setContent(`

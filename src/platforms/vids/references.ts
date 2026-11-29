@@ -66,7 +66,7 @@ export async function uploadVidsReferenceInPage(input: {
   if (!signatureOk) return { ok: false, reason: "reference_format_invalid", href };
   const exactBytes = bytes.slice().buffer as ArrayBuffer;
   try {
-    const image = await createImageBitmap(new Blob([exactBytes], { type: input.mimeType }));
+    const image = await createImageBitmap(new Blob([exactBytes], { type: input.mimeType }), { imageOrientation: "from-image" });
     const dimensionsMatch = image.width === input.width && image.height === input.height && image.width * image.height <= 40_000_000;
     image.close();
     if (!dimensionsMatch) return { ok: false, reason: "reference_dimensions_mismatch", href };
