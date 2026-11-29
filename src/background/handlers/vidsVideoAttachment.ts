@@ -7,6 +7,7 @@ import { CONNECTOR_PROTOCOL_VERSION } from "../../platforms/shared/contracts";
 import { parseProviderRoute } from "../../platforms/shared/providerRoute";
 import { inspectVidsAiComposerInPage } from "../../platforms/vids/composer";
 import { uploadVidsReferenceInPage } from "../../platforms/vids/references";
+import { prepareVidsReferenceRepresentation } from "../../platforms/vids/referenceRepresentation";
 import type { ExtensionRepositories } from "../../storage/repositories";
 
 type Injection = { documentId?: string; frameId?: number; result?: unknown };
@@ -135,13 +136,16 @@ export function createVidsVideoAttachmentHandler(deps: {
         pinned.sha256 !== item.reference.sha256 || pinned.mimeType !== item.reference.mimeType ||
         pinned.byteSize !== item.reference.byteSize || pinned.width !== item.reference.width || pinned.height !== item.reference.height)
       return resultError("prepared_reference_binding_mismatch");
-    if (!(["image/png", "image/jpeg"] as string[]).includes(pinned.mimeType) || pinned.byteSize > MAX_REFERENCE_CAPTURE_BYTES || pinned.width * pinned.height > MAX_REFERENCE_CAPTURE_PIXELS)
+    if (pinned.byteSize > MAX_REFERENCE_CAPTURE_BYTES || pinned.width * pinned.height > MAX_REFERENCE_CAPTURE_PIXELS)
       return resultError("reference_format_or_limits_unsupported");
     let bytes: Uint8Array;
     try { bytes = new Uint8Array(await pinned.bytes.arrayBuffer()); } catch { return resultError("reference_bytes_unavailable"); }
     if (bytes.byteLength !== pinned.byteSize || bytes.byteLength !== item.reference.byteSize || await sha256Bytes(bytes) !== item.reference.sha256)
       return resultError("reference_bytes_integrity_failed");
 
+    const preparation = await prepareVidsReferenceRepresentation({ bytes, mimeType: pinned.mimeType, byteSize: pinned.byteSize, width: pinned.width, height: pinned.height, sha256: pinned.sha256 });
+    if (!preparation.ok) return resultError(preparation.reason);
+    const representation = preparation.representation;
     const before = await validateTarget(batch);
     if ("reason" in before) return resultError(before.reason ?? "vids_target_validation_failed");
     const documentId = before.binding.documentId;
@@ -158,7 +162,8 @@ export function createVidsVideoAttachmentHandler(deps: {
     const operation: VidsVideoAttachmentOperation = {
       id, preparedBatchId, workspaceId: batch.workspaceId, itemId, shotId: item.canonicalShotId,
       referenceId: pinned.referenceId, assignmentVersion: pinned.assignmentVersion, referenceSha256: pinned.sha256,
-      mimeType: pinned.mimeType as "image/png" | "image/jpeg", byteSize: pinned.byteSize, width: pinned.width, height: pinned.height,
+      mimeType: pinned.mimeType, byteSize: pinned.byteSize, width: pinned.width, height: pinned.height,
+      uploadRepresentation: { kind: representation.kind, sourceMimeType: representation.sourceMimeType, sourceSha256: representation.sourceSha256, sourceByteSize: representation.sourceByteSize, mimeType: representation.mimeType, sha256: representation.sha256, byteSize: representation.byteSize, width: representation.width, height: representation.height },
       tabId: current.selected.tabId, canonicalTarget: current.selected.canonicalTarget, documentId,
       status: "action_intent", createdAt: timestamp, updatedAt: timestamp,
     };
@@ -183,7 +188,7 @@ export function createVidsVideoAttachmentHandler(deps: {
         target: { tabId: operation.tabId, documentIds: [operation.documentId] },
         world: "MAIN",
         func: uploadVidsReferenceInPage,
-        args: [{ base64: encoded(bytes), mimeType: operation.mimeType, byteSize: operation.byteSize, width: operation.width, height: operation.height, sha256: operation.referenceSha256, timeoutMs: 20_000 }],
+        args: [{ base64: encoded(representation.bytes), mimeType: representation.mimeType, byteSize: representation.byteSize, width: representation.width, height: representation.height, sha256: representation.sha256, timeoutMs: 20_000 }],
       });
       if (responses[0]?.documentId !== operation.documentId) return uncertain("upload", "vids_document_changed_during_upload");
       upload = responses[0]?.result as typeof upload;
@@ -206,8 +211,8 @@ export function createVidsVideoAttachmentHandler(deps: {
     const next: VidsVideoAttachmentOperation = {
       ...operation, status: "attached", updatedAt: completedAt,
       uploadEvidence: {
-        mechanism: "verified_document_file_input", exactBytesSha256: operation.referenceSha256, byteSize: operation.byteSize,
-        mimeType: operation.mimeType, fileInputCount: 1, inputChangeDispatched: true, previewLoaded: true,
+        mechanism: "verified_document_file_input", exactBytesSha256: operation.referenceSha256, uploadRepresentationSha256: representation.sha256, byteSize: representation.byteSize,
+        mimeType: representation.mimeType, sourceMimeType: operation.mimeType, sourceByteSize: operation.byteSize, sourceWidth: operation.width, sourceHeight: operation.height, fileInputCount: 1, inputChangeDispatched: true, previewLoaded: true,
         previewWidth: upload.previewWidth, previewHeight: upload.previewHeight, removalControlPresent: true,
         uploadOperationId: deps.makeUploadOperationId?.() ?? crypto.randomUUID(), uploadedAt: completedAt,
       },
