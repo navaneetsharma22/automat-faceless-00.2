@@ -96,8 +96,12 @@ export async function uploadVidsReferenceInPage(input: {
   let fileInput = inputs.length === 1 ? inputs[0] : undefined;
   let inputIsCurrentlyOwned: (candidate: HTMLInputElement, currentPanel: HTMLElement) => boolean = (candidate, currentPanel) => currentPanel.contains(candidate);
   let submitted = false;
-  const deliverToInput = (candidate: HTMLInputElement, currentPanel: HTMLElement): string | undefined => {
-    if (!candidate.isConnected || !inputIsCurrentlyOwned(candidate, currentPanel)) return "upload_file_input_ownership_lost";
+  const deliverToInput = (candidate: HTMLInputElement, currentPanel: HTMLElement, activationBound = false): string | undefined => {
+    // The menu route may prove ownership through the exact synchronous
+    // Upload-action call stack even when the provider detached its input
+    // before calling input.click(). The legacy direct-input route always
+    // requires a live input owned by the active Animate panel.
+    if ((!candidate.isConnected && !activationBound) || (candidate.isConnected && !inputIsCurrentlyOwned(candidate, currentPanel))) return "upload_file_input_ownership_lost";
     const accepted = candidate.accept.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean).sort().join(",");
     if (candidate.multiple || accepted !== "image/jpeg,image/png") return "image_input_contract_unsupported";
     try {
@@ -174,40 +178,69 @@ export async function uploadVidsReferenceInPage(input: {
     const uploadAction = actions[0]!;
     const owningMenu = menus.find((menu) => menu.contains(uploadAction));
     const wrapperInput = owningMenu ? relatedInput(uploadAction, owningMenu) : undefined;
-    const processedClicks = new WeakSet<Event>();
-    let activationSeen = false;
+    let uploadActionEvents = 0;
+    let activationCalls = 0;
+    let activationCandidate: HTMLInputElement | undefined;
     let activationFailure: string | undefined;
-    const captureInputActivation = (event: Event) => {
-      if (!(event.target instanceof HTMLInputElement) || event.target.type !== "file" || processedClicks.has(event)) return;
-      processedClicks.add(event);
-      const wasAlreadyCancelled = event.defaultPrevented;
-      if (event.cancelable) event.preventDefault();
-      activationSeen = true;
-      if (!event.cancelable || !event.defaultPrevented) { activationFailure = "upload_file_chooser_cancellation_unavailable"; return; }
-      if (wasAlreadyCancelled) { activationFailure = "upload_file_activation_cancelled"; return; }
-      if (fileInput) { activationFailure = "upload_file_activation_ambiguous"; return; }
-      const active = activeAnimatePanel();
-      if (active.reason || !active.panel) { activationFailure = active.reason ?? "animate_panel_unavailable_during_upload"; return; }
-      panel = active.panel;
-      if (wrapperInput && event.target !== wrapperInput) { activationFailure = "upload_file_input_binding_mismatch"; return; }
-      const liveMenus = associatedMenus();
-      inputIsCurrentlyOwned = (candidate, currentPanel) => currentPanel.contains(candidate) || liveMenus.some((menu) => menu.isConnected && menu.contains(candidate));
-      const failure = deliverToInput(event.target, panel);
-      if (failure) { activationFailure = failure; return; }
-      fileInput = event.target;
+    let inUploadActivation = false;
+    const onUploadActionEvent = (event: Event) => {
+      if (event.target !== uploadAction || event.currentTarget !== uploadAction) return;
+      uploadActionEvents += 1;
+      if (uploadActionEvents > 1) activationFailure = "upload_source_action_ambiguous";
     };
-    const stopCapturing = () => {
-      document.removeEventListener("click", captureInputActivation, true);
-      wrapperInput?.removeEventListener("click", captureInputActivation, true);
+    const clickDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "click");
+    if (!clickDescriptor || typeof clickDescriptor.value !== "function" || (!clickDescriptor.configurable && !clickDescriptor.writable))
+      return { ok: false, reason: "upload_file_input_activation_unavailable", href };
+    const nativeClick = clickDescriptor.value as (this: HTMLElement) => void;
+    const recordActivationReceiver = (receiver: HTMLInputElement) => {
+      activationCalls += 1;
+      // Suppress chooser activation only while this one Upload dispatch is on
+      // the stack. Defer delivery until it returns so duplicate receivers fail
+      // closed without assigning or dispatching to either input.
+      if (activationCalls !== 1) { activationFailure = "upload_file_activation_ambiguous"; return; }
+      if (uploadActionEvents !== 1 || activationFailure) { activationFailure ??= "upload_source_action_unavailable"; return; }
+      activationCandidate = receiver;
     };
-    document.addEventListener("click", captureInputActivation, true);
-    wrapperInput?.addEventListener("click", captureInputActivation, true);
-    try { uploadAction.click(); } catch { stopCapturing(); return { ok: false, reason: "upload_source_action_failed", href }; }
-    const inputDeadline = Date.now() + Math.max(1_000, Math.min(input.timeoutMs, 30_000));
-    while (!activationSeen && Date.now() < inputDeadline) await new Promise((resolve) => setTimeout(resolve, 50));
-    stopCapturing();
+    const interceptedClick = function (this: HTMLElement): void {
+      if (!inUploadActivation || this === uploadAction || !(this instanceof HTMLInputElement) || this.type !== "file") {
+        Reflect.apply(nativeClick, this, []);
+        return;
+      }
+      recordActivationReceiver(this);
+    };
+    const restoreClick = () => {
+      try { Object.defineProperty(HTMLElement.prototype, "click", clickDescriptor); }
+      catch { activationFailure = "upload_activation_cleanup_failed"; }
+      uploadAction.removeEventListener("click", onUploadActionEvent, true);
+    };
+    try {
+      uploadAction.addEventListener("click", onUploadActionEvent, true);
+      Object.defineProperty(HTMLElement.prototype, "click", { ...clickDescriptor, value: interceptedClick });
+    } catch {
+      uploadAction.removeEventListener("click", onUploadActionEvent, true);
+      return { ok: false, reason: "upload_file_input_activation_unavailable", href };
+    }
+    try {
+      inUploadActivation = true;
+      uploadAction.click();
+    } catch {
+      activationFailure ??= "upload_source_action_failed";
+    } finally {
+      inUploadActivation = false;
+      restoreClick();
+    }
     if (activationFailure) return { ok: false, ...(submitted ? { submitted: true } : {}), reason: activationFailure, href };
-    if (!activationSeen || !fileInput || !submitted) return { ok: false, reason: "upload_file_input_activation_unavailable", href };
+    if (uploadActionEvents !== 1 || activationCalls !== 1 || !activationCandidate) return { ok: false, reason: "upload_file_input_activation_unavailable", href };
+    const activeAfterActivation = activeAnimatePanel();
+    if (activeAfterActivation.reason || !activeAfterActivation.panel) return { ok: false, reason: activeAfterActivation.reason ?? "animate_panel_unavailable_after_upload_action", href };
+    panel = activeAfterActivation.panel;
+    const liveMenus = associatedMenus();
+    inputIsCurrentlyOwned = (candidate, currentPanel) => currentPanel.contains(candidate) || liveMenus.some((menu) => menu.isConnected && menu.contains(candidate));
+    if (activationCandidate.isConnected && activationCandidate !== wrapperInput && !panel.contains(activationCandidate))
+      return { ok: false, reason: "upload_file_input_binding_mismatch", href };
+    const deliveryFailure = deliverToInput(activationCandidate, panel, true);
+    if (deliveryFailure) return { ok: false, ...(submitted ? { submitted: true } : {}), reason: deliveryFailure, href };
+    fileInput = activationCandidate;
   } else {
     const active = activeAnimatePanel();
     if (active.reason || !active.panel) return { ok: false, reason: active.reason ?? "animate_panel_unavailable_before_upload", href };

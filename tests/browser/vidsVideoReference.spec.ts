@@ -80,7 +80,7 @@ test("Add image Upload source menu selects only its owned Upload action and assi
     add.addEventListener("click", () => { counts.add += 1; menu.hidden = false; });
     const actions = [...menu.querySelectorAll("button")];
     actions[0]!.addEventListener("click", () => { counts.drive += 1; }); actions[1]!.addEventListener("click", () => { counts.photos += 1; });
-    actions[2]!.addEventListener("click", () => { counts.upload += 1; const input = document.createElement("input"); input.type = "file"; input.accept = "image/png, image/jpeg"; input.hidden = true; input.addEventListener("click", () => { counts.input += 1; }); input.addEventListener("change", () => { const image = document.createElement("img"); image.alt = "Uploaded image preview"; image.src = URL.createObjectURL(input.files![0]!); const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(image, remove); }); panel.append(input); input.click(); menu.remove(); });
+    actions[2]!.addEventListener("click", () => { counts.upload += 1; const input = document.createElement("input"); input.type = "file"; input.accept = "image/png, image/jpeg"; input.hidden = true; input.addEventListener("change", () => { counts.input += 1; const image = document.createElement("img"); image.alt = "Uploaded image preview"; image.src = URL.createObjectURL(input.files![0]!); const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(image, remove); }); panel.append(input); input.click(); menu.remove(); });
     (window as unknown as { testCounts: typeof counts }).testCounts = counts;
   });
   const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 3000 });
@@ -120,10 +120,10 @@ test("Animate Add image role=group binds Upload to its own input among three sou
     const result = await page.evaluate(uploadVidsReferenceInPage, { base64: payloadBase64, mimeType: "image/png", byteSize: payloadBytes.length, width, height, sha256: await sha256Bytes(payloadBytes), timeoutMs: 3000 });
     expect(result).toMatchObject({ ok: true, previewWidth: width, previewHeight: height });
   }
-  expect(await page.evaluate(() => (window as unknown as { testCounts: Record<string, number> }).testCounts)).toEqual({ drive: 0, photos: 0, upload: 2, driveInput: 0, photosInput: 0, uploadInput: 2, inputEvents: 2, changeEvents: 2 });
+  expect(await page.evaluate(() => (window as unknown as { testCounts: Record<string, number> }).testCounts)).toEqual({ drive: 0, photos: 0, upload: 2, driveInput: 0, photosInput: 0, uploadInput: 0, inputEvents: 2, changeEvents: 2 });
 });
 
-test("Upload activation cancels the chooser, delivers exact bytes while connected, then survives popup teardown", async ({ page }) => {
+test("Upload activation binds its input click receiver before popup teardown and delivers exact bytes to that detached input", async ({ page }) => {
   await page.goto("http://127.0.0.1:5173/");
   await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add-teardown" aria-label="Add image" aria-haspopup="dialog" aria-expanded="true">Add image</button><div role="group" aria-labelledby="add-teardown"><div><button aria-label="Drive">Drive</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Photos">Photos</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Upload">Upload</button><input id="upload-source-input" type="file" accept="image/png, image/jpeg" hidden></div></div></section></aside>`);
   let chooserCount = 0;
@@ -141,7 +141,7 @@ test("Upload activation cancels the chooser, delivers exact bytes while connecte
   });
   const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 1000 });
   expect(result).toMatchObject({ ok: true, submitted: true, previewWidth: 1, previewHeight: 1 });
-  expect(await page.evaluate(() => (window as unknown as { lifecycleCounters: Record<string, number> }).lifecycleCounters)).toEqual({ upload: 1, drive: 0, photos: 0, inputClicks: 1, chooserPrevented: 1, inputEvents: 1, changeEvents: 1, connectedAtChange: true });
+  expect(await page.evaluate(() => (window as unknown as { lifecycleCounters: Record<string, number> }).lifecycleCounters)).toEqual({ upload: 1, drive: 0, photos: 0, inputClicks: 0, chooserPrevented: 0, inputEvents: 1, changeEvents: 1, connectedAtChange: false });
   expect(await page.locator("[role=group]").count()).toBe(0);
   expect(await page.locator("input[type=file]").count()).toBe(0);
   expect(await page.evaluate(async () => { const file = (window as unknown as { deliveredFile: File }).deliveredFile; const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer())); return { size: file.size, type: file.type, hash: [...digest].map((value) => value.toString(16).padStart(2, "0")).join("") }; })).toEqual({ size: bytes.length, type: "image/png", hash: sha256 });
@@ -149,26 +149,86 @@ test("Upload activation cancels the chooser, delivers exact bytes while connecte
   expect(chooserCount).toBe(0);
 });
 
-test("a chooser cancellation before delivery never assigns or dispatches the prepared file", async ({ page }) => {
+test("Upload creates a different detached input and its own provider change handler receives the exact prepared file", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add-detached" aria-label="Add image" aria-haspopup="dialog" aria-expanded="true">Add image</button><div role="group" aria-labelledby="add-detached"><div><button aria-label="Drive">Drive</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Photos">Photos</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Upload">Upload</button><input id="old-upload-input" type="file" accept="image/png, image/jpeg" hidden></div></div></section></aside>`);
+  await page.evaluate(() => {
+    const panel = document.querySelector<HTMLElement>("[role=tabpanel]")!, group = document.querySelector<HTMLElement>("[role=group]")!;
+    const oldInput = document.querySelector<HTMLInputElement>("#old-upload-input")!;
+    const counts = { upload: 0, input: 0, change: 0, exactFile: false };
+    group.querySelector<HTMLButtonElement>("[aria-label=Upload]")!.addEventListener("click", () => {
+      counts.upload += 1;
+      const receiver = document.createElement("input"); receiver.type = "file"; receiver.accept = "image/png, image/jpeg";
+      receiver.addEventListener("input", () => { counts.input += 1; });
+      receiver.addEventListener("change", () => {
+        counts.change += 1; counts.exactFile = receiver.files?.length === 1 && receiver.files[0] instanceof File;
+        const preview = document.createElement("img"); preview.alt = "Uploaded image preview"; preview.src = URL.createObjectURL(receiver.files![0]!);
+        const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(preview, remove);
+        (window as unknown as { actualReceiver: HTMLInputElement }).actualReceiver = receiver;
+      });
+      receiver.click();
+      group.remove();
+      (window as unknown as { oldInput: HTMLInputElement }).oldInput = oldInput;
+      (window as unknown as { detachedCounts: typeof counts }).detachedCounts = counts;
+    });
+  });
+  const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 1000 });
+  expect(result).toMatchObject({ ok: true, submitted: true, previewWidth: 1, previewHeight: 1 });
+  const proof = await page.evaluate(async () => {
+    const state = window as unknown as { actualReceiver: HTMLInputElement; oldInput: HTMLInputElement; detachedCounts: Record<string, unknown> };
+    const receiver = state.actualReceiver, file = receiver.files?.[0];
+    const digest = file ? [...new Uint8Array(await crypto.subtle.digest("SHA-256", await file.arrayBuffer()))].map((value) => value.toString(16).padStart(2, "0")).join("") : "";
+    return { counts: state.detachedCounts, sameAsOld: receiver === state.oldInput, connected: receiver.isConnected, files: receiver.files?.length, size: file?.size, type: file?.type, hash: digest };
+  });
+  expect(proof).toEqual({ counts: { upload: 1, input: 1, change: 1, exactFile: true }, sameAsOld: false, connected: false, files: 1, size: bytes.length, type: "image/png", hash: sha256 });
+  expect(await page.locator("[role=group]").count()).toBe(0);
+  expect(await page.locator("input[type=file]").count()).toBe(0);
+});
+
+test("Upload activation restores HTMLElement.click when the activation call throws", async ({ page }) => {
+  await page.goto("http://127.0.0.1:5173/");
+  await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add-throw" aria-label="Add image" aria-haspopup="dialog" aria-expanded="true">Add image</button><div role="group" aria-labelledby="add-throw"><div><button aria-label="Drive">Drive</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Photos">Photos</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Upload">Upload</button><input type="file" accept="image/png, image/jpeg" hidden></div></div></section></aside>`);
+  await page.evaluate(() => {
+    const input = document.querySelector<HTMLInputElement>("[aria-label=Upload] + input")!;
+    const before = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "click")!.value;
+    input.addEventListener("change", () => { (window as unknown as { changeCount: number }).changeCount = 1; });
+    Object.defineProperty(document.querySelector<HTMLButtonElement>("[aria-label=Upload]"), "click", { configurable: true, value: () => { throw new Error("fixture activation failed"); } });
+    (window as unknown as { originalClick: unknown; sourceInput: HTMLInputElement }).originalClick = before;
+    (window as unknown as { sourceInput: HTMLInputElement }).sourceInput = input;
+  });
+  const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 1000 });
+  expect(result).toMatchObject({ ok: false, reason: "upload_source_action_failed" });
+  expect(await page.evaluate(() => {
+    const state = window as unknown as { originalClick: unknown; sourceInput: HTMLInputElement; changeCount?: number };
+    return { restored: Object.getOwnPropertyDescriptor(HTMLElement.prototype, "click")?.value === state.originalClick, files: state.sourceInput.files?.length, changes: state.changeCount ?? 0 };
+  })).toEqual({ restored: true, files: 0, changes: 0 });
+});
+
+test("ambiguous unrelated and Upload input receivers fail without assigning or dispatching either file", async ({ page }) => {
   await page.goto("http://127.0.0.1:5173/");
   await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add-cancel" aria-label="Add image" aria-haspopup="dialog" aria-expanded="true">Add image</button><div role="group" aria-labelledby="add-cancel"><div><button aria-label="Drive">Drive</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Photos">Photos</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Upload">Upload</button><input id="cancelled-input" type="file" accept="image/png, image/jpeg" hidden></div></div></section></aside>`);
   await page.evaluate(() => {
     const input = document.querySelector<HTMLInputElement>("#cancelled-input")!, group = document.querySelector<HTMLElement>("[role=group]")!;
-    const counters = { upload: 0, inputEvents: 0, changeEvents: 0 };
-    document.addEventListener("click", (event) => { if (event.target === input) event.preventDefault(); }, true);
+    const unrelated = document.createElement("input"); unrelated.type = "file"; unrelated.accept = "image/png, image/jpeg";
+    const counters = { upload: 0, unrelatedChange: 0, inputEvents: 0, changeEvents: 0 };
+    unrelated.addEventListener("change", () => { counters.unrelatedChange += 1; });
     input.addEventListener("input", () => { counters.inputEvents += 1; }); input.addEventListener("change", () => { counters.changeEvents += 1; });
-    group.querySelector<HTMLButtonElement>("[aria-label=Upload]")!.addEventListener("click", () => { counters.upload += 1; input.click(); group.remove(); });
-    (window as unknown as { lifecycleCounters: typeof counters; cancelledInput: HTMLInputElement }).lifecycleCounters = counters;
+    group.querySelector<HTMLButtonElement>("[aria-label=Upload]")!.addEventListener("click", () => { counters.upload += 1; unrelated.click(); input.click(); group.remove(); });
+    (window as unknown as { lifecycleCounters: typeof counters; cancelledInput: HTMLInputElement; unrelatedInput: HTMLInputElement }).lifecycleCounters = counters;
     (window as unknown as { cancelledInput: HTMLInputElement }).cancelledInput = input;
+    (window as unknown as { unrelatedInput: HTMLInputElement }).unrelatedInput = unrelated;
   });
   const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 1000 });
-  expect(result).toMatchObject({ ok: false, reason: "upload_file_activation_cancelled" });
+  expect(result).toMatchObject({ ok: false, reason: "upload_file_activation_ambiguous" });
   expect(result.submitted).toBeUndefined();
-  expect(await page.evaluate(() => (window as unknown as { lifecycleCounters: Record<string, number> }).lifecycleCounters)).toEqual({ upload: 1, inputEvents: 0, changeEvents: 0 });
-  expect(await page.evaluate(() => (window as unknown as { cancelledInput: HTMLInputElement }).cancelledInput.files?.length)).toBe(0);
+  expect(await page.evaluate(() => (window as unknown as { lifecycleCounters: Record<string, number> }).lifecycleCounters)).toEqual({ upload: 1, unrelatedChange: 0, inputEvents: 0, changeEvents: 0 });
+  expect(await page.evaluate(() => {
+    const state = window as unknown as { cancelledInput: HTMLInputElement; unrelatedInput: HTMLInputElement };
+    return [state.cancelledInput.files?.length ?? 0, state.unrelatedInput.files?.length ?? 0];
+  })).toEqual([0, 0]);
 });
 
-test("repeated Upload input activation is stopped after one exact file delivery", async ({ page }) => {
+test("repeated Upload input activation fails before delivering a file", async ({ page }) => {
   await page.goto("http://127.0.0.1:5173/");
   await page.setContent(`<aside role="complementary" aria-label="AI video clip"><button role="tab" aria-label="Animate" aria-selected="true">Animate</button><section role="tabpanel" aria-label="Animate"><button id="add-duplicate-click" aria-label="Add image" aria-haspopup="dialog" aria-expanded="true">Add image</button><div role="group" aria-labelledby="add-duplicate-click"><div><button aria-label="Drive">Drive</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Photos">Photos</button><input type="file" accept="image/png, image/jpeg" hidden></div><div><button aria-label="Upload">Upload</button><input type="file" accept="image/png, image/jpeg" hidden></div></div></section></aside>`);
   await page.evaluate(() => {
@@ -180,8 +240,8 @@ test("repeated Upload input activation is stopped after one exact file delivery"
     (window as unknown as { duplicateActivationCounts: typeof counts }).duplicateActivationCounts = counts;
   });
   const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 1000 });
-  expect(result).toMatchObject({ ok: false, submitted: true, reason: "upload_file_activation_ambiguous" });
-  expect(await page.evaluate(() => (window as unknown as { duplicateActivationCounts: Record<string, number> }).duplicateActivationCounts)).toEqual({ upload: 1, clicks: 2, inputEvents: 1, changeEvents: 1 });
+  expect(result).toMatchObject({ ok: false, reason: "upload_file_activation_ambiguous" });
+  expect(await page.evaluate(() => (window as unknown as { duplicateActivationCounts: Record<string, number> }).duplicateActivationCounts)).toEqual({ upload: 1, clicks: 0, inputEvents: 0, changeEvents: 0 });
 });
 
 test("Upload action with no file-input activation fails without delivering bytes", async ({ page }) => {
@@ -237,14 +297,14 @@ test("waits for a delayed owned Upload group after Add image rerenders with a ne
         const menu = document.createElement("div"); menu.setAttribute("role", "group"); menu.setAttribute("aria-labelledby", replacement.id);
         const option = document.createElement("div"), upload = document.createElement("button"), fileInput = document.createElement("input");
         upload.setAttribute("aria-label", "Upload"); upload.textContent = "Upload"; fileInput.type = "file"; fileInput.accept = "image/png, image/jpeg"; fileInput.hidden = true;
-        fileInput.addEventListener("click", () => fileInput.dataset.clicked = "true"); fileInput.addEventListener("change", () => { const preview = document.createElement("img"); preview.alt = "Uploaded image preview"; preview.src = URL.createObjectURL(fileInput.files![0]!); const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(preview, remove); });
+        fileInput.addEventListener("click", () => fileInput.dataset.clicked = "true"); fileInput.addEventListener("change", () => { fileInput.dataset.delivered = "true"; const preview = document.createElement("img"); preview.alt = "Uploaded image preview"; preview.src = URL.createObjectURL(fileInput.files![0]!); const remove = document.createElement("button"); remove.setAttribute("aria-label", "Remove image"); panel.append(preview, remove); });
         upload.addEventListener("click", () => fileInput.click()); option.append(upload, fileInput); menu.append(option); panel.append(menu);
       }, 120);
     });
   });
   const result = await page.evaluate(uploadVidsReferenceInPage, { base64: pngBase64, mimeType: "image/png", byteSize: bytes.length, width: 1, height: 1, sha256, timeoutMs: 3000 });
   expect(result).toMatchObject({ ok: true, previewWidth: 1, previewHeight: 1 });
-  expect(await page.locator("input[type=file]").getAttribute("data-clicked")).toBe("true");
+  expect(await page.locator("input[type=file]").getAttribute("data-delivered")).toBe("true");
 });
 
 test("production Vids file-input upload binds exact bytes and leaves prompt, settings, Generate and timeline untouched", async ({ page }) => {
