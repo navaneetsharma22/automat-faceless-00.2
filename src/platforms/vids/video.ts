@@ -512,7 +512,36 @@ export async function transitionVidsComposerFromPreviousInPage(input: {
     const addControls = [...context.panel.querySelectorAll<HTMLElement>("button, [role='button']")].filter(visible).filter((element) => name(element) === "Add image");
     const fileInputs = [...context.panel.querySelectorAll<HTMLInputElement>("input[type='file']")];
     const currentPreviews = [...context.panel.querySelectorAll<HTMLImageElement>("img[alt='Uploaded image preview']")].filter(visible);
-    return currentPreviews.length === 0 && editorIsEmpty(context.editor) && addControls.length === 1 && fileInputs.length === 1;
+    if (fileInputs.length === 0) {
+      const owner = addControls.length === 1 ? addControls[0]! : undefined;
+      if (!owner || owner.getAttribute("aria-expanded") === "true") return false;
+      const controlledIds = (owner.getAttribute("aria-controls") ?? "").split(/\s+/).filter(Boolean);
+      const associated = [
+        ...controlledIds.flatMap((id) => { const element = document.getElementById(id); return element ? [element] : []; }),
+        ...(owner.id ? [...document.querySelectorAll<HTMLElement>("[role='menu'],[role='listbox'],[role='dialog'],[role='group']")]
+          .filter((element) => (element.getAttribute("aria-labelledby") ?? "").split(/\s+/).includes(owner.id)) : []),
+      ].filter((element, index, all) => all.indexOf(element) === index && visible(element));
+      if (associated.length) return false;
+    }
+    if (fileInputs.length === 3) {
+      const owner = addControls.length === 1 ? addControls[0]! : undefined;
+      if (!owner?.id) return false;
+      const controlledIds = (owner.getAttribute("aria-controls") ?? "").split(/\s+/).filter(Boolean);
+      const associated = [
+        ...controlledIds.flatMap((id) => { const element = document.getElementById(id); return element ? [element] : []; }),
+        ...[...document.querySelectorAll<HTMLElement>("[role='menu'],[role='listbox'],[role='dialog'],[role='group']")]
+          .filter((element) => (element.getAttribute("aria-labelledby") ?? "").split(/\s+/).includes(owner.id)),
+      ].filter((element, index, all) => all.indexOf(element) === index && visible(element));
+      if (associated.length !== 1 || !fileInputs.every((fileInput) => associated[0]!.contains(fileInput))) return false;
+      const uploadActions = [...associated[0]!.querySelectorAll<HTMLElement>("button,[role='menuitem'],[role='option']")]
+        .filter(visible).filter((element) => name(element) === "Upload");
+      if (uploadActions.length !== 1) return false;
+    }
+    // The supported Vids upload contracts expose different input counts:
+    // closed Add image (zero), its owned source popup (three), or legacy (one).
+    // Cleanup only observes these controls; it never opens the picker or picks
+    // an input from the set.
+    return currentPreviews.length === 0 && editorIsEmpty(context.editor) && addControls.length === 1 && [0, 1, 3].includes(fileInputs.length);
   };
   if (input.phase === "inspect_clean") {
     const initial = resolveFreshContext();
@@ -544,12 +573,13 @@ export async function transitionVidsComposerFromPreviousInPage(input: {
     if (stableReads < 3 || Date.now() - stableSince < 500 || !last) return blocked("settlement", "vids_refreshed_composer_not_clean");
     return { href, ok: true, changed: false, diagnostics: { ...diagnostic, stage: "complete", settledPromptEmpty: true, cleanupState: "already_empty" } };
   }
-  const waitForEmptyComposer = async () => {
+  const waitForEmptyComposer = async (rejectNonEmpty = false) => {
     const deadline = Date.now() + input.timeoutMs;
     let stableReads = 0, stableSince = 0;
     let previousPanel: HTMLElement | undefined, previousEditor: HTMLElement | undefined;
     while (Date.now() < deadline) {
       const context = resolveFreshContext();
+      if (rejectNonEmpty && context && !editorIsEmpty(context.editor)) return false;
       if (context && contextIsEmptyAndReady(context)) {
         if (context.panel === previousPanel && context.editor === previousEditor) stableReads += 1;
         else { stableReads = 1; stableSince = Date.now(); }
@@ -589,11 +619,18 @@ export async function transitionVidsComposerFromPreviousInPage(input: {
     selection?.removeAllRanges();
     if (execResult) context.editor.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward" }));
     diagnostic.clearAttempt = "contenteditable_input";
+    let deletionObserved = false;
     let deadline = Date.now() + Math.min(input.timeoutMs, 500);
     while (Date.now() < deadline) {
       context = resolveFreshContext();
-      if (context && editorIsEmpty(context.editor)) { diagnostic.immediatePromptEmpty = true; if (contextIsEmptyAndReady(context)) { diagnostic.settledPromptEmpty = true; finishTrace(context.panel, "expanded"); return { href, ok: true, changed: true, diagnostics: { ...diagnostic, handoffTrace: trace, cleanupState: "already_empty" as const, stage: "complete" as const } }; } }
-      else if (context && serialize(context.editor) !== input.prompt) return blocked("prompt_clear", "vids_previous_composer_content_conflict");
+      if (context && editorIsEmpty(context.editor)) {
+        deletionObserved = true; diagnostic.immediatePromptEmpty = true;
+        if (contextIsEmptyAndReady(context)) {
+          if (await waitForEmptyComposer(true)) { context = resolveFreshContext()!; diagnostic.settledPromptEmpty = true; finishTrace(context.panel, "expanded"); return { href, ok: true, changed: true, diagnostics: { ...diagnostic, handoffTrace: trace, cleanupState: "already_empty" as const, stage: "complete" as const } }; }
+          context = resolveFreshContext();
+          if (context && !editorIsEmpty(context.editor)) return blocked("prompt_clear", "vids_previous_composer_content_conflict");
+        }
+      } else if (context && (deletionObserved || serialize(context.editor) !== input.prompt)) return blocked("prompt_clear", "vids_previous_composer_content_conflict");
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     context = resolveFreshContext();
@@ -608,7 +645,13 @@ export async function transitionVidsComposerFromPreviousInPage(input: {
     diagnostic.promptActualSha256 = currentHash;
     const fallbackClearControls = [...context.panel.querySelectorAll<HTMLElement>("button, [role='button']")].filter(visible).filter((element) => name(element) === "Clear prompt and image" || element.getAttribute("data-tooltip")?.trim() === "Clear prompt and image");
     diagnostic.clearAvailable = fallbackClearControls.length === 1 ? "unique" : fallbackClearControls.length ? "ambiguous" : "missing";
-    if (editorIsEmpty(context.editor) && contextIsEmptyAndReady(context)) { diagnostic.immediatePromptEmpty = true; diagnostic.settledPromptEmpty = true; finishTrace(context.panel, "expanded"); return { href, ok: true, changed: true, diagnostics: { ...diagnostic, handoffTrace: trace, cleanupState: "already_empty" as const, stage: "complete" as const } }; }
+    if (editorIsEmpty(context.editor)) {
+      diagnostic.immediatePromptEmpty = true;
+      if (await waitForEmptyComposer(true)) { context = resolveFreshContext()!; diagnostic.settledPromptEmpty = true; finishTrace(context.panel, "expanded"); return { href, ok: true, changed: true, diagnostics: { ...diagnostic, handoffTrace: trace, cleanupState: "already_empty" as const, stage: "complete" as const } }; }
+      context = resolveFreshContext();
+      if (context && !editorIsEmpty(context.editor)) return blocked("prompt_clear", "vids_previous_composer_content_conflict");
+      return blocked("prompt_clear", "vids_empty_composer_controls_not_ready");
+    }
     if (currentText !== input.prompt || currentHash !== input.promptSha256) return blocked("prompt_clear", "vids_previous_composer_content_conflict");
     if (fallbackClearControls.length !== 1) return blocked("prompt_clear", "vids_previous_prompt_clear_failed");
     diagnostic.clearAttempt = "native_clear";
@@ -617,8 +660,14 @@ export async function transitionVidsComposerFromPreviousInPage(input: {
     deadline = Date.now() + input.timeoutMs;
     while (Date.now() < deadline) {
       context = resolveFreshContext();
-      if (context && editorIsEmpty(context.editor)) { diagnostic.immediatePromptEmpty = true; if (contextIsEmptyAndReady(context)) { diagnostic.settledPromptEmpty = true; diagnostic.editorRebound = true; finishTrace(context.panel, "expanded"); return { href, ok: true, changed: true, diagnostics: { ...diagnostic, handoffTrace: trace, cleanupState: "already_empty", stage: "complete" } }; } }
-      else if (context && serialize(context.editor) !== input.prompt) return blocked("prompt_clear", "vids_previous_composer_content_conflict");
+      if (context && editorIsEmpty(context.editor)) {
+        deletionObserved = true; diagnostic.immediatePromptEmpty = true;
+        if (contextIsEmptyAndReady(context)) {
+          if (await waitForEmptyComposer(true)) { context = resolveFreshContext()!; diagnostic.settledPromptEmpty = true; diagnostic.editorRebound = true; finishTrace(context.panel, "expanded"); return { href, ok: true, changed: true, diagnostics: { ...diagnostic, handoffTrace: trace, cleanupState: "already_empty", stage: "complete" } }; }
+          context = resolveFreshContext();
+          if (context && !editorIsEmpty(context.editor)) return blocked("prompt_clear", "vids_previous_composer_content_conflict");
+        }
+      } else if (context && (deletionObserved || serialize(context.editor) !== input.prompt)) return blocked("prompt_clear", "vids_previous_composer_content_conflict");
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     return blocked("prompt_clear", "vids_previous_prompt_clear_failed");
@@ -700,7 +749,7 @@ export async function transitionVidsComposerFromPreviousInPage(input: {
   // A worker may restart after the verified Remove-image click but before the
   // exact prior prompt is cleared. Resume may finish only that owned boundary,
   // or continue from an already-empty composer; conflicting text is untouched.
-  if (previews.length === 0) {
+    if (previews.length === 0) {
     if (!input.checkpointedOwnership) return blocked("ownership", "vids_cleanup_checkpoint_required");
     if (input.phase === "remove_reference" && currentPrompt === input.prompt && diagnostic.promptHashMatches)
       return { href, ok: true, changed: false, diagnostics: { ...diagnostic, cleanupState: "reference_removed_prompt_present", stage: "complete" } };

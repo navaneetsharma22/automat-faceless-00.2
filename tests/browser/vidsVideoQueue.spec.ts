@@ -205,6 +205,45 @@ test("interrupted cleanup resumes from the removed-image boundary only for the e
   expect(await page.locator("[role=textbox]").textContent()).toBe("unrelated user edit");
 });
 
+test("exact prior prompt deletion settles a BR newline with the closed Add image route and zero inputs", async ({ page }) => {
+  await install(page);
+  await page.locator("input[type=file]").evaluate((input) => input.remove());
+  await page.evaluate(() => { document.execCommand = () => { document.querySelector("[role=textbox]")!.innerHTML = "<br>"; document.querySelectorAll("input[type=file]").forEach((input) => input.remove()); return true; }; });
+  const result = await page.evaluate(transitionVidsComposerFromPreviousInPage, { prompt: previousPrompt, promptSha256: await sha256Hex(previousPrompt), referenceSha256: await sha256Bytes(bytes), referenceMimeType: "image/png", referenceByteSize: bytes.length, referenceWidth: 1, referenceHeight: 1, timeoutMs: 900 });
+  expect(result).toMatchObject({ ok: true, changed: true, diagnostics: { settledPromptEmpty: true, previewCount: 0, fileInputCount: 0 } });
+  expect(await page.locator("[role=textbox]").evaluate((editor) => editor.innerHTML)).toBe("<br>");
+  expect(await page.locator("button[aria-label='Generate']").count()).toBe(1);
+});
+
+test("checkpointed empty composer is idempotent with zero inputs or the owned three-input popup", async ({ page }) => {
+  for (const inputCount of [0, 3]) {
+    await install(page);
+    await page.locator("img[alt='Uploaded image preview'], button[aria-label='Remove image']").evaluateAll((nodes) => nodes.forEach((node) => node.remove()));
+    await page.locator("[role=textbox]").evaluate((editor) => { editor.innerHTML = "<br>"; });
+    await page.locator("input[type=file]").evaluate((input) => input.remove());
+    await page.locator("[role=tabpanel]").evaluate((panel) => panel.insertAdjacentHTML("afterbegin", '<button id="add-cleanup" aria-label="Add image" aria-haspopup="dialog">Add image</button>'));
+    if (inputCount === 3) await page.locator("[role=tabpanel]").evaluate((panel) => { panel.querySelector("#add-cleanup")!.setAttribute("aria-expanded", "true"); panel.insertAdjacentHTML("beforeend", '<div role="group" aria-labelledby="add-cleanup"><button aria-label="Upload">Upload</button><input type="file"><input type="file"><input type="file"></div>'); });
+    const result = await page.evaluate(transitionVidsComposerFromPreviousInPage, { prompt: previousPrompt, promptSha256: await sha256Hex(previousPrompt), referenceSha256: await sha256Bytes(bytes), referenceMimeType: "image/png", referenceByteSize: bytes.length, referenceWidth: 1, referenceHeight: 1, timeoutMs: 800, checkpointedOwnership: true, phase: "clear_prompt" });
+    expect(result).toMatchObject({ ok: true, changed: false, diagnostics: { cleanupState: "already_empty", settledPromptEmpty: true, previewCount: 0, fileInputCount: inputCount } });
+    expect(await page.locator("[role=textbox]").evaluate((editor) => editor.innerHTML)).toBe("<br>");
+  }
+});
+
+test("text that appears while the empty placeholder settles is preserved as a conflict", async ({ page }) => {
+  await install(page);
+  await page.evaluate(() => {
+    document.execCommand = () => {
+      const editor = document.querySelector<HTMLElement>("[role=textbox]")!;
+      editor.innerHTML = "<br>";
+      setTimeout(() => { editor.textContent = "foreign text during settlement"; }, 100);
+      return true;
+    };
+  });
+  const result = await page.evaluate(transitionVidsComposerFromPreviousInPage, { prompt: previousPrompt, promptSha256: await sha256Hex(previousPrompt), referenceSha256: await sha256Bytes(bytes), referenceMimeType: "image/png", referenceByteSize: bytes.length, referenceWidth: 1, referenceHeight: 1, timeoutMs: 900 });
+  expect(result).toMatchObject({ ok: false, reason: "vids_previous_composer_content_conflict", changed: false });
+  expect(await page.locator("[role=textbox]").evaluate((editor) => editor.textContent)).toBe("foreign text during settlement");
+});
+
 test("cleanup rebinds a replaced Animate panel and editor after image removal", async ({ page }) => {
   await install(page);
   await page.evaluate((prompt) => {
