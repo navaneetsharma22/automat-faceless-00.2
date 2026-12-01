@@ -427,6 +427,33 @@ describe("Flow original reference source resolution (Section 9.B)", () => {
     vi.useRealTimers();
   });
 
+  it("waits for a delayed detail image to decode before returning its URL", async () => {
+    vi.useFakeTimers();
+    const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
+    const token = "delayed_image_token";
+    const galleryUrl = `https://flow.google.com/asb/${token}=s1600-rw`;
+    const detailUrl = `https://flow.google.com/asb/${token}=s0`;
+    const doc = install(`<flow-image-tile><img data-media-id="${id}" src="${galleryUrl}"></flow-image-tile>`);
+    doc.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      const image = doc.createElement("img");
+      image.alt = "Read-only image view";
+      image.src = detailUrl;
+      let loaded = false;
+      Object.defineProperties(image, {
+        complete: { get: () => loaded },
+        naturalWidth: { get: () => loaded ? 1344 : 0 },
+        naturalHeight: { get: () => loaded ? 756 : 0 },
+      });
+      doc.body.append(image);
+      sizeElements(doc);
+      setTimeout(() => { loaded = true; }, 250);
+    });
+    const pending = flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl });
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(pending).resolves.toMatchObject({ ok: true, url: detailUrl });
+    vi.useRealTimers();
+  });
+
   it("reports reference_detail_not_opened with opened=false when no overlay ever appears", async () => {
     vi.useFakeTimers();
     const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";

@@ -555,10 +555,10 @@ describe("Flow video execution document rebinding (Phase 4 regression suite)", (
       queueId: `flow-video:${batchId}`,
       preparedBatchId: batchId,
       state: "paused",
-      pauseReason: "candidate_bytes_mismatch",
+      pauseReason: "reference_detail_image_incomplete",
       items: [
         { itemId: "item-1", order: 0, shotId: "1", referenceId: ref1, promptHash: f.batch.items[0]!.contentHash, state: "sent", attemptId: "attempt-1", dispatchReceipt: item1Receipt },
-        { itemId: "item-2", order: 1, shotId: "2", referenceId: ref2, promptHash: f.batch.items[1]!.contentHash, state: "failed", reason: "candidate_bytes_mismatch" },
+        { itemId: "item-2", order: 1, shotId: "2", referenceId: ref2, promptHash: f.batch.items[1]!.contentHash, state: "failed", reason: "reference_detail_image_incomplete" },
       ],
       lastDispatchAt: 50,
       nextActionAt: null,
@@ -567,8 +567,8 @@ describe("Flow video execution document rebinding (Phase 4 regression suite)", (
       updatedAt: 50,
     });
 
-    // Recheck & Resume Item 2
-    const resumed = await f.handler.recheckAndResume(batchId, 1, true);
+    // Resume the pre-intent Shot 2 failure without touching Shot 1's receipt.
+    const resumed = await f.handler.resume(batchId, 1, true);
     expect(resumed.state).toBe("sent");
 
     // Item 1 is STILL sent with original attemptId and receipt
