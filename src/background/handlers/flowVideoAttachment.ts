@@ -995,6 +995,12 @@ export function createFlowVideoAttachmentHandler(deps: {
         });
         if (result[0]?.documentId !== input.documentId) throw new Error("target_changed");
         resolution = result[0]?.result as typeof resolution;
+        if (resolution?.code === "reference_detail_image_incomplete" && resolution.href &&
+            isBoundFlowProjectUrl(resolution.href, input.projectId)) {
+          // The pinned ASB token comes from the caller's unique media-ID
+          // gallery resolution; this error result does not provide a detail URL.
+          verifiedAsbToken = flowAsbTokenFromImageUrl(input.galleryUrl);
+        }
         if (!resolution?.ok || !resolution.url || !resolution.href)
           throw new Error(resolution?.code && /^[a-z0-9_]{1,64}$/.test(resolution.code) ? resolution.code : "reference_detail_unavailable");
         if (!isBoundFlowProjectUrl(resolution.href, input.projectId))
@@ -1060,6 +1066,29 @@ export function createFlowVideoAttachmentHandler(deps: {
               failure = result?.code ?? "reference_gallery_restore_failed";
           } catch {
             failure = "reference_gallery_restore_failed";
+          }
+        }
+      }
+      // A detail overlay may open before its image finishes decoding. In that
+      // case, the pinned gallery URL is still an identity-bound observed
+      // candidate (resolved from the unique media-ID tile by the caller).
+      // Try that exact URL in the verified Flow document; it is usable only
+      // when its raw bytes match the saved reference hash. Never synthesize a
+      // replacement URL on this path.
+      if (failure === "reference_detail_image_incomplete" && verifiedAsbToken &&
+          documentOrigin === "https://flow.google.com") {
+        const galleryToken = flowAsbTokenFromImageUrl(input.galleryUrl);
+        if (galleryToken === verifiedAsbToken) {
+          try {
+            const gallery = await captureSameOrigin(input.galleryUrl);
+            if ((await sha256Bytes(gallery.bytes)) === input.expectedSha256) {
+              acquired = { ...gallery, attemptedRepresentation: "gallery_tile" };
+              failure = undefined;
+            }
+          } catch (error) {
+            if (error instanceof Error && error.message === "target_changed") throw error;
+            // Retain the detail readiness reason when this fallback is absent
+            // or unavailable; it is the observed primary failure.
           }
         }
       }

@@ -532,3 +532,11 @@ Confirmed live blocker: Following the granular diagnostic split, inspecting Shot
 - Typecheck (`tsc --noEmit` and `tsc -b`): **PASS** (0 errors).
 - Production build: **PASS**, package ID **`automat-faceless-0.1.0-mwlu2065`** (4 JavaScript bundles in `dist/`).
 - Live browser verification: **NOT_RUN**; no live Add, Generate, or resume action performed.
+
+## Incomplete detail image and pinned gallery recovery — 1 December 2026
+
+The reported live failure was `reference_detail_image_incomplete`. Source review confirms the resolver waits for a visible identity-accepted detail image with `complete`, positive natural width, and positive natural height. When that condition never settles, it returns the reason before returning observed candidates; the worker then stops before its hash-verified observed representation fallback. The separate read-only inspection path can acquire the pinned candidate in the verified document, explaining how it could subsequently obtain exact saved bytes.
+
+The live values (same SHA-256 and length for expected/saved/candidate, 1344×756 WebP; `s0` PNG HTTP 200 with another hash; synthesized `s1600-rw` HTTP 403; observed gallery `s1600-rw` WebP HTTP 200 with matching hash) establish a representation and acquisition-path difference. They do not distinguish a slow decode from a stale detail view. The repair uses only the pinned, token-matched same-origin gallery URL and exact saved-byte SHA-256 verification; arbitrary URLs and hash bypass are not accepted. Existing attachment chip and Generate verification gates remain required.
+
+Offline regressions cover delayed decode, never-completing detail image, exact matching gallery WebP after incomplete detail, wrong gallery bytes with no Add, and guarded Shot 2 recovery preserving Shot 1's Sent receipt. Focused suite result: **130/130 PASS**; typecheck and diff check PASS. This is fixture evidence only. No live retry, Add, Generate, Resume, or extension reload was performed; live verification remains **NOT_RUN**.

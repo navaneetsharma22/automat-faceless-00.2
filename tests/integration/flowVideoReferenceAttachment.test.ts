@@ -1932,6 +1932,51 @@ describe("Flow video reference attachment request-to-handler integration (offlin
     const dynamicJpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x99, 0x88, 0x77]);
     const asbDetailUrl = "https://flow.google.com/asb/pinned-fixture=s1600";
 
+    it("uses the exact pinned gallery bytes when the detail image remains incomplete", async () => {
+      const f = await fixture({
+        savedReferenceBytes: webpBytes,
+        candidateMimeType: "image/webp",
+        candidateSourceUrl: "https://flow.google.com/asb/pinned-fixture=s1600-rw",
+        originalSourceUrl: asbDetailUrl,
+        detailResolveFailure: true,
+        detailResolveCode: "reference_detail_image_incomplete",
+        captureBytes: webpBytes,
+      });
+
+      await expect(f.client.request("flow.video.attachReference", {
+        preparedBatchId: batchId,
+        itemId,
+      })).resolves.toEqual({ status: "attached" });
+      const captures = f.executeScript.mock.calls
+        .map(([call]) => call as MockInjection)
+        .filter((call) => call.func === flowReferenceCaptureInPage);
+      expect(captures).toHaveLength(1);
+      expect(captures[0]?.args?.[0]).toMatchObject({
+        sourceUrl: "https://flow.google.com/asb/pinned-fixture=s1600-rw",
+      });
+      expect(f.addActivation).toHaveBeenCalledTimes(1);
+    });
+
+    it("rejects wrong gallery bytes after incomplete detail without activating Add", async () => {
+      const wrongBytes = new Uint8Array([...webpBytes, 0xff]);
+      const f = await fixture({
+        savedReferenceBytes: webpBytes,
+        candidateMimeType: "image/webp",
+        candidateSourceUrl: "https://flow.google.com/asb/pinned-fixture=s1600-rw",
+        originalSourceUrl: asbDetailUrl,
+        detailResolveFailure: true,
+        detailResolveCode: "reference_detail_image_incomplete",
+        captureBytes: wrongBytes,
+      });
+
+      await expect(f.client.request("flow.video.attachReference", {
+        preparedBatchId: batchId,
+        itemId,
+      })).resolves.toMatchObject({ status: "blocked", reason: "reference_detail_image_incomplete" });
+      expect(f.addActivation).not.toHaveBeenCalled();
+      expect(await f.repositories.getFlowVideoAttachmentOperation(`${batchId}:${itemId}`)).toBeUndefined();
+    });
+
     it("accepts the exact saved WebP representation when detail original is dynamic JPEG with mismatched hash", async () => {
       const f = await fixture({
         savedReferenceBytes: webpBytes,
