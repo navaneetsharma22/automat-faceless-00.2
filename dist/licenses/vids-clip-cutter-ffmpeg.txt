@@ -1,0 +1,18 @@
+Vids Clip Cutter includes these packaged FFmpeg WebAssembly components:
+
+- @ffmpeg/ffmpeg 0.12.10 (MIT), Copyright Jerome Wu and contributors.
+- @ffmpeg/core 0.12.6. The npm package metadata states MIT; its bundled FFmpeg
+  core also follows the licenses of FFmpeg and the external libraries enabled
+  in that binary. The upstream FFmpeg.wasm documentation describes the core as
+  carrying those upstream licenses. This build uses the libx264 H.264 encoder,
+  which is GPL-2.0-or-later; the corresponding FFmpeg build is GPL-2.0-or-later.
+
+Upstream license and source references:
+- FFmpeg.wasm wrapper: https://github.com/ffmpegwasm/ffmpeg.wasm/tree/main/packages/ffmpeg
+- FFmpeg.wasm core license: https://github.com/ffmpegwasm/ffmpeg.wasm-core/blob/master/LICENSE.md
+- FFmpeg COPYING.GPLv2: https://ffmpeg.org/legal.html
+- FFmpeg COPYING.LGPLv2.1: https://ffmpeg.org/legal.html
+
+The source project identifies the wrapper as MIT and explains that core follows
+FFmpeg and enabled external-library licenses. The packaged worker, core loader,
+and WebAssembly files are pinned and integrity-checked by tools/build.mjs.

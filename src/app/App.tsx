@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Button } from "./components/Button";
 import { ConnectionStatus } from "./components/ConnectionStatus";
 import controlStyles from "./components/controls.module.css";
@@ -36,8 +44,13 @@ import type { BatchPairingResult } from "../domain/batches/pairShots";
 import { sha256Hex } from "../domain/batches/hashPrompt";
 import styles from "./Dashboard.module.css";
 
+const VidsClipCutterScreen = lazy(
+  () => import("./features/clip-cutter/VidsClipCutter"),
+);
+
 function Dashboard() {
   const [workspace, setWorkspace] = useState<Workspace>("Images");
+  const [cutterVisited, setCutterVisited] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [imageImportSession] = useState(
     () => new ImportPreviewSession("image"),
@@ -74,6 +87,11 @@ function Dashboard() {
   >();
   const [videoConfirmed, setVideoConfirmed] = useState(false);
   const [destination, setDestination] = useState<"Flow" | "Vids">("Flow");
+
+  const selectWorkspace = useCallback((nextWorkspace: Workspace) => {
+    if (nextWorkspace === "Vids Clip Cutter") setCutterVisited(true);
+    setWorkspace(nextWorkspace);
+  }, []);
 
   const updateImageSettingsConfirmation = async (
     checked: boolean,
@@ -213,7 +231,7 @@ function Dashboard() {
           </span>
         </a>
         <p className={styles.navLabel}>WORKSPACE</p>
-        <Navigation active={workspace} onSelect={setWorkspace} />
+        <Navigation active={workspace} onSelect={selectWorkspace} />
         <ConnectionStatus />
       </aside>
 
@@ -293,10 +311,17 @@ function Dashboard() {
               setDestination={setDestination}
               confirmed={videoConfirmed}
               setConfirmed={setVideoConfirmed}
-              onNavigateToReferences={() => setWorkspace("References")}
+              onNavigateToReferences={() => selectWorkspace("References")}
             />
           </div>
           {workspace === "Downloads" ? <DownloadsView persistenceClient={batchClient} /> : null}
+          {cutterVisited ? (
+            <div hidden={workspace !== "Vids Clip Cutter"}>
+              <Suspense fallback={<p role="status">Opening the clip cutter…</p>}>
+                <VidsClipCutterScreen />
+              </Suspense>
+            </div>
+          ) : null}
           <details className={styles.advanced}>
             <summary>
               Advanced details <span>Technical preview information</span>
@@ -332,6 +357,8 @@ function workspaceSubtitle(workspace: Workspace) {
     References: "Reference capture and assignment status.",
     Videos: "Prepare a video source and review destination requirements.",
     Downloads: "Check available generated results and downloads.",
+    "Vids Clip Cutter":
+      "Split a local MP4 into ordered time-based clips and save them on this device.",
   }[workspace];
 }
 

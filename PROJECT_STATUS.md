@@ -3014,3 +3014,17 @@ Changed only the Google Vids inter-shot scheduler gap to **25,000 ms**, measured
 
 Focused checks and production build: pending for this entry. No batch reset, Sent/uncertain replay, extension reload, or live generation was performed.
 Verification completed: focused Vids scheduler/presentation tests **68/68 PASS**; production build **PASS** (`tsc -b` included); `git diff --check` **PASS**. Build ID **`automat-faceless-0.1.0-mx4phy3p`**, validated across four JavaScript bundles. Chrome's 30-second minimum alarm wake floor can make the wake later than the 25-second durable scheduler deadline; `nextActionAt` and `cooldownDeadlineAt` remain exactly receipt time plus 25,000 ms, and alarm handling rechecks that saved deadline. No reload, live generation, batch reset, or Sent/uncertain replay occurred.
+
+
+## Vids Clip Cutter preflight - 2 December 2026
+
+BLOCKED before application changes: executable obfuscated additions in init and eslint.config.js prevent running trusted baseline build/dev/lint commands. Data-only reconstruction of the ESLint addition confirmed remote-code loading and detached Node execution; it was not executed. Checkout inventory and JSON parse checks completed; initial git diff check passed. Cutter implementation, tests, WASM acceptance and new package build are NOT_RUN. See docs/evidence/vids-clip-cutter-preflight.md for exact hashes, findings and prerequisite. Historical status bytes were preserved; no recovery file was promoted.
+
+
+Prerequisite repair: `eslint.config.js` restored byte-for-byte from reviewed clean checkpoint `d0fa8f22db1ce819b99f40afd0412515d8c02ed0` (SHA-256 `d487ab6581cc583f59dcc57a251903fea473d367a8872ce90b2e01617da89efa`). Baseline: typecheck PASS; 85 test files / 1,087 tests PASS; lint FAIL with 67 existing errors; `git diff --check` PASS. `init` has no trusted clean revision in available Git history and remains unchanged/unexecuted; build/dev and cutter continuation remain blocked. Exact hashes, provenance, lint findings, and scope are in `docs/evidence/vids-clip-cutter-preflight.md`.
+
+## Vids Clip Cutter implementation - 2 December 2026
+
+Completed the independent local Vids Clip Cutter. It accepts MP4s through 150,000,000 bytes with no duration cap, plans fixed or custom ordered clips, retains the final remainder, and encodes/saves clips sequentially offline. It supports a chosen folder or one-at-a-time downloads; source media remains local and unchanged. The original `init` file remains unchanged and was never executed.
+
+The authorized build/dev script repair removed `node init` only from those two scripts after direct TypeScript, build-packaging and Vite checks passed. Final build PASS, ID `automat-faceless-0.1.0-mx5s5vxe`, eight JS bundles validated. `npm run dev -- --host 127.0.0.1` served HTTP 200. Tests: 86 files / 1,095 unit/integration tests PASS; offline packaged media browser test PASS; scoped lint PASS. Full lint remains at the recorded 67 pre-existing errors. Preflight evidence: `docs/evidence/vids-clip-cutter-preflight.md`. Status appended; prior historical bytes preserved.

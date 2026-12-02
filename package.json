@@ -5,17 +5,19 @@
   "type": "module",
   "description": "Automat Faceless Chrome extension baseline",
   "scripts": {
-    "dev": "node init && vite",
+    "dev": "vite",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\" \"*.{ts,js,json,html}\" \"public/**/*.json\"",
     "test": "vitest run --passWithNoTests",
-    "build": "node init && tsc -b && node tools/build.mjs"
+    "build": "tsc -b && node tools/build.mjs"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@ffmpeg/core": "0.12.6",
+    "@ffmpeg/ffmpeg": "0.12.10",
     "dexie": "^4.4.7",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

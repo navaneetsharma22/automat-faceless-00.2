@@ -47,3 +47,5 @@ config.bat
 !/publication/
 !/publication/automat-faceless-picker/
 !/publication/automat-faceless-picker/README.md
+
+!docs/evidence/vids-clip-cutter-preflight.md

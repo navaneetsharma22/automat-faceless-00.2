@@ -1,8 +1,19 @@
 import styles from "../Dashboard.module.css";
 
-export type Workspace = "Images" | "References" | "Videos" | "Downloads";
+export type Workspace =
+  | "Images"
+  | "References"
+  | "Videos"
+  | "Downloads"
+  | "Vids Clip Cutter";
 
-const workspaces: Workspace[] = ["Images", "References", "Videos", "Downloads"];
+const workspaces: Workspace[] = [
+  "Images",
+  "References",
+  "Videos",
+  "Downloads",
+  "Vids Clip Cutter",
+];
 
 export function Navigation({
   active,

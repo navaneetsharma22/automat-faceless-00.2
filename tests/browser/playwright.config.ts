@@ -46,6 +46,7 @@ export default defineConfig({
     "referenceCaptureStorage.spec.ts",
     "flowVideoAttachmentStorage.spec.ts",
     "hostedMp4Preparation.spec.ts",
+    "vidsClipCutterOffline.spec.ts",
   ],
   reporter: "list",
   webServer: {
