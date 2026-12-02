@@ -141,7 +141,7 @@ export function ClipCutterProgress({
           ) : null}
         </span>
       </div>
-      <p className={styles.progressStatus} role="status" aria-live="polite" aria-atomic="true">
+      <p className={`${styles.progressStatus} ${stage === "error" ? styles.progressStatusError : ""}`} role="status" aria-live="polite" aria-atomic="true">
         {status}
       </p>
     </section>

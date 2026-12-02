@@ -232,6 +232,10 @@
   overflow-wrap: anywhere;
 }
 
+.progressStatusError {
+  color: var(--color-error);
+}
+
 @keyframes cutter-progress-spin {
   to {
     transform: rotate(360deg);
