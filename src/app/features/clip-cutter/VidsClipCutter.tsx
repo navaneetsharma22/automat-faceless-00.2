@@ -3,7 +3,14 @@ import { Button } from "../../components/Button";
 import { Field } from "../../components/Field";
 import { Notice } from "../../components/Notice";
 import { Select } from "../../components/Select";
+import { useToast } from "../../components/ToastHost";
 import controlStyles from "../../components/controls.module.css";
+import {
+  addUniqueSavedClip,
+  ClipCutterProgress,
+  ClipCutterProgressEventLedger,
+  type ClipCutterProgressStage,
+} from "./ClipCutterProgress";
 import {
   createCutPlan,
   formatFileSize,
@@ -35,11 +42,13 @@ type CompletedClip = {
   endSeconds: number;
 };
 
-type JobStatus = "idle" | "running" | "complete" | "cancelled" | "partial" | "error";
+type JobStatus = "idle" | "running" | "complete" | "cancelled" | "error";
 
 type JobState = {
   status: JobStatus;
   completed: CompletedClip[];
+  totalCount: number;
+  stage?: ClipCutterProgressStage;
   current?: CutSegment;
   message?: string;
 };
@@ -89,6 +98,7 @@ function planFor(
 }
 
 export default function VidsClipCutter() {
+  const toast = useToast();
   const [file, setFile] = useState<File | null>(null);
   const [fileUrl, setFileUrl] = useState<string>();
   const [metadata, setMetadata] = useState<VideoMetadata | null>(null);
@@ -100,7 +110,7 @@ export default function VidsClipCutter() {
   const [outputChoice, setOutputChoice] = useState<OutputFolderChoice>();
   const [manualFallback, setManualFallback] = useState(false);
   const [outputError, setOutputError] = useState<string>();
-  const [job, setJob] = useState<JobState>({ status: "idle", completed: [] });
+  const [job, setJob] = useState<JobState>({ status: "idle", completed: [], totalCount: 0 });
   const [savingClip, setSavingClip] = useState(false);
   const [pendingDownload, setPendingDownload] = useState<PendingDownload>();
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -109,6 +119,7 @@ export default function VidsClipCutter() {
   const busyRef = useRef(false);
   const outputCommitRef = useRef(false);
   const generationRef = useRef(0);
+  const progressEventsRef = useRef(new ClipCutterProgressEventLedger());
   const resultUrlRef = useRef<string | undefined>(undefined);
   const currentJobRef = useRef(job);
   currentJobRef.current = job;
@@ -119,6 +130,20 @@ export default function VidsClipCutter() {
   );
   const plan = planResult.plan;
   const isRunning = job.status === "running";
+
+  const notifyJobTransition = (
+    jobId: string,
+    transition: string,
+    kind: "success" | "warning" | "error",
+    message: string,
+  ) => {
+    if (!progressEventsRef.current.claim(jobId, transition)) return;
+    toast.add({
+      kind,
+      message,
+      dedupeKey: `clip-cutter:${jobId}:${transition}`,
+    });
+  };
 
   useEffect(() => {
     if (!file) {
@@ -154,7 +179,7 @@ export default function VidsClipCutter() {
     if (busyRef.current) return;
     setInputError(undefined);
     setMetadata(null);
-    setJob({ status: "idle", completed: [] });
+    setJob({ status: "idle", completed: [], totalCount: 0 });
     setFile(null);
     if (!candidate) return;
     const validation = validateMp4Input(candidate.name, candidate.size, candidate.type);
@@ -212,20 +237,32 @@ export default function VidsClipCutter() {
 
   const cancelJob = () => {
     if (!busyRef.current || outputCommitRef.current) return;
+    const jobId = String(generationRef.current);
     generationRef.current += 1;
     busyRef.current = false;
     encoderRef.current?.terminate();
     encoderRef.current = undefined;
     finishManualPause();
     const completed = currentJobRef.current.completed;
+    const totalCount = currentJobRef.current.totalCount;
     setJob({
-      status: completed.length > 0 ? "partial" : "cancelled",
+      status: "cancelled",
       completed,
+      totalCount,
+      stage: "cancelled",
       message:
         completed.length > 0
           ? `Cancelled. ${completed.length} saved clip${completed.length === 1 ? "" : "s"} remain available.`
           : "Split cancelled before any clips were saved.",
     });
+    notifyJobTransition(
+      jobId,
+      "cancelled",
+      "warning",
+      completed.length > 0
+        ? `Split cancelled. ${completed.length} of ${totalCount} clips saved.`
+        : "Split cancelled. No clips were saved.",
+    );
   };
 
   const beginSplit = async () => {
@@ -240,12 +277,18 @@ export default function VidsClipCutter() {
     }
     const generation = generationRef.current + 1;
     generationRef.current = generation;
+    const jobId = String(generation);
+    const segments = [...plan.segments];
+    const totalCount = segments.length;
+    progressEventsRef.current.reset();
     busyRef.current = true;
     setOutputError(undefined);
     setPendingDownload(undefined);
-    const completed: CompletedClip[] = [];
+    let completed: CompletedClip[] = [];
     let encoder: import("./ffmpegEngine").ClipEncoder | undefined;
-    setJob({ status: "running", completed });
+    let activeSegment: CutSegment | undefined;
+    let activeStage: ClipCutterProgressStage = "preparing";
+    setJob({ status: "running", completed, totalCount, stage: activeStage });
 
     try {
       const { createClipEncoder } = await import("./ffmpegEngine");
@@ -256,18 +299,30 @@ export default function VidsClipCutter() {
       }
       encoderRef.current = encoder;
 
-      for (const segment of plan.segments) {
+      for (const segment of segments) {
         if (generation !== generationRef.current) return;
+        activeSegment = segment;
+        activeStage = "encoding";
         setJob({
           status: "running",
           completed: [...completed],
+          totalCount,
+          stage: activeStage,
           current: segment,
         });
         const blob = await encoder.encode(segment);
         if (generation !== generationRef.current) return;
         if (outputChoice) {
           outputCommitRef.current = true;
+          activeStage = "saving";
           setSavingClip(true);
+          setJob({
+            status: "running",
+            completed: [...completed],
+            totalCount,
+            stage: activeStage,
+            current: segment,
+          });
           try {
             await saveClipToFolder(outputChoice.directory, segment.fileName, blob);
           } finally {
@@ -276,44 +331,77 @@ export default function VidsClipCutter() {
           }
         } else {
           const url = URL.createObjectURL(blob);
+          activeStage = "waiting";
+          setJob({
+            status: "running",
+            completed: [...completed],
+            totalCount,
+            stage: activeStage,
+            current: segment,
+          });
           setPendingDownload({ url, fileName: segment.fileName, clicked: false });
           await new Promise<void>((resolve) => {
             manualPauseRef.current = { resolve };
           });
         }
         if (generation !== generationRef.current) return;
-        completed.push({
+        const savedResult = addUniqueSavedClip(completed, {
           fileName: segment.fileName,
           durationSeconds: segment.durationSeconds,
           startSeconds: segment.startSeconds,
           endSeconds: segment.endSeconds,
         });
-        setJob({
-          status: "running",
-          completed: [...completed],
-          current:
-            plan.segments[segment.index] === undefined
-              ? undefined
-              : plan.segments[segment.index],
-        });
+        completed = savedResult.saved;
+        if (savedResult.added) {
+          notifyJobTransition(
+            jobId,
+            `saved:${segment.fileName}`,
+            "success",
+            `${segment.fileName} saved — ${completed.length} of ${totalCount}`,
+          );
+          const nextSegment = segments[segment.index];
+          if (nextSegment) {
+            activeStage = "encoding";
+            setJob({
+              status: "running",
+              completed: [...completed],
+              totalCount,
+              stage: activeStage,
+              current: nextSegment,
+            });
+          }
+        }
       }
       if (generation !== generationRef.current) return;
       setJob({
         status: "complete",
         completed,
-        message: `Saved ${completed.length} clip${completed.length === 1 ? "" : "s"}${outputChoice ? ` in ${outputChoice.name}` : " through individual browser downloads"}.`,
+        totalCount,
+        stage: "complete",
       });
+      notifyJobTransition(
+        jobId,
+        "complete",
+        "success",
+        `All ${totalCount} clips saved successfully`,
+      );
     } catch (error) {
       if (generation !== generationRef.current) return;
       const message = fileErrorMessage(error);
+      const failureMessage = activeStage === "saving"
+        ? `Could not save ${activeSegment?.fileName ?? "the clip"}: ${message}`
+        : activeStage === "encoding"
+          ? `Could not encode ${activeSegment?.fileName ?? "the clip"}: ${message}`
+          : `Could not start the clip cutter: ${message}`;
       setJob({
-        status: completed.length > 0 ? "partial" : "error",
+        status: "error",
         completed: [...completed],
-        message:
-          completed.length > 0
-            ? `${message} ${completed.length} earlier clip${completed.length === 1 ? " was" : "s were"} already saved.`
-            : message,
+        totalCount,
+        stage: "error",
+        current: activeSegment,
+        message: failureMessage,
       });
+      notifyJobTransition(jobId, "failed", "error", failureMessage);
     } finally {
       if (encoder) await encoder.dispose();
       if (generation === generationRef.current) {
@@ -323,13 +411,6 @@ export default function VidsClipCutter() {
       }
     }
   };
-
-  const jobNoticeKind =
-    job.status === "complete"
-      ? "success"
-      : job.status === "partial" || job.status === "cancelled"
-        ? "warning"
-        : "error";
 
   return (
     <div className={styles.layout} data-build-id={__AUTOMAT_BUILD_ID__}>
@@ -552,12 +633,14 @@ export default function VidsClipCutter() {
             </Button>
           )}
         </div>
-        {isRunning ? (
-          <Notice kind="info" label="Processing" announce={false}>
-            {job.current
-              ? `${savingClip ? "Saving" : "Encoding"} ${job.current.fileName} (${formatMediaTime(job.current.startSeconds)}–${formatMediaTime(job.current.endSeconds)}). ${job.completed.length} of ${plan?.segments.length ?? 0} clips are saved. Encoding may take time; this screen does not cancel a slow job automatically.`
-              : "Starting the local FFmpeg worker. No clip has been saved yet."}
-          </Notice>
+        {job.status !== "idle" && job.stage ? (
+          <ClipCutterProgress
+            saved={job.completed}
+            totalCount={job.totalCount}
+            stage={job.stage}
+            current={job.current}
+            message={job.message}
+          />
         ) : null}
         {pendingDownload ? (
           <div className={styles.manualDownload}>
@@ -586,11 +669,6 @@ export default function VidsClipCutter() {
         ) : null}
       </section>
 
-      {job.message ? (
-        <Notice kind={jobNoticeKind} label={job.status === "complete" ? "Complete" : job.status === "partial" || job.status === "cancelled" ? "Partial result" : "Processing error"}>
-          {job.message}
-        </Notice>
-      ) : null}
       {job.completed.length > 0 ? (
         <section className={styles.panel} aria-labelledby="cutter-results-title">
           <div className={styles.panelHeading}>

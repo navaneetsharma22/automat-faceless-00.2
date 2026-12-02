@@ -143,6 +143,101 @@
   margin-block-start: var(--space-4);
 }
 
+.progressPanel {
+  width: 100%;
+  min-width: 0;
+  margin-block-start: var(--space-4);
+}
+
+.progressHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  margin-block-end: var(--space-3);
+}
+
+.progressHeader h2 {
+  min-width: 0;
+  margin: 0;
+  color: var(--color-text);
+  font-size: var(--font-size-lg);
+  line-height: var(--line-height-tight);
+}
+
+.progressPercentage {
+  flex: 0 0 auto;
+  color: var(--color-text);
+  font-size: var(--font-size-lg);
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.progressRow {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.progressTrack {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 10px;
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-surface-raised);
+}
+
+.progressFill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-accent);
+  transition: width 180ms ease-out;
+}
+
+.progressActivitySlot {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  place-items: center;
+  color: var(--color-success);
+}
+
+.progressSpinner {
+  width: 18px;
+  height: 18px;
+  border: 2px solid color-mix(in srgb, var(--color-accent) 28%, var(--color-border));
+  border-block-start-color: var(--color-accent);
+  border-radius: 50%;
+  animation: cutter-progress-spin 850ms linear infinite;
+}
+
+.progressCheck {
+  color: var(--color-success);
+  font-size: 1.25rem;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.progressStatus {
+  margin: var(--space-2) 0 0;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-normal);
+  overflow-wrap: anywhere;
+}
+
+@keyframes cutter-progress-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .manualDownload {
   justify-content: space-between;
   margin-block-start: var(--space-4);
@@ -171,6 +266,17 @@
 
 .resultDetails {
   margin-block-start: var(--space-1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progressFill {
+    transition: none;
+  }
+
+  .progressSpinner {
+    animation: none;
+    border-block-end-color: transparent;
+  }
 }
 
 .srOnly {
