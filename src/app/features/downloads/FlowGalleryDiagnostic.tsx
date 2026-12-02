@@ -760,6 +760,7 @@ type FlowClipImportRow = {
   galleryAssetId?: string;
   galleryIdentityEvidence?: "same_card_detail_link" | "detail_selected_asset_match";
   detailSelectedAssetId?: string;
+  detailIdentityEvidence?: "selected_asset_uuid" | "route_only_preview";
   thumbnail: {
     available: boolean;
     width?: number;
@@ -1255,6 +1256,9 @@ export function FlowClipDownloads({
           </div>
           <p className={styles.clipMessage}>
             Discovered {galleryImport.discovered} · Processed {galleryImport.imported + galleryImport.alreadyPresent + galleryImport.unresolved} · Not processed {Math.max(0, galleryImport.discovered - galleryImport.imported - galleryImport.alreadyPresent - galleryImport.unresolved)} · Pending candidates {galleryImport.pendingCandidates ?? Math.max(0, galleryImport.discovered - galleryImport.imported - galleryImport.alreadyPresent - galleryImport.unresolved)} · Imported {galleryImport.imported} · Already present {galleryImport.alreadyPresent} · Unresolved {galleryImport.unresolved} · Repeated discoveries {galleryImport.repeatedDiscoveries ?? 0} · Open attempts {galleryImport.openAttempts ?? 0} · Scan {galleryImport.scanCompleteness === "pending" ? "in progress" : galleryImport.scanCompleteness}
+            {(galleryImport.routeOnlyCount ?? 0) > 0
+              ? ` · Route-only (${galleryImport.routeOnlyCount}: preview only; media asset UUID and download/output provenance unverified)`
+              : null}
           </p>
           {galleryImport.stopStage ? (
             <p className={styles.clipMessage}>
@@ -1418,9 +1422,14 @@ export function FlowClipDownloads({
                       <div><dt>Project UUID</dt><dd><code>{row.projectId}</code></dd></div>
                       <div><dt>Clip UUID</dt><dd><code>{row.clipId}</code></dd></div>
                       <div><dt>Imported route</dt><dd>{row.routeVerified ? "Verified for this imported row" : "Not verified"}</dd></div>
-                      {row.galleryImportMethod ? <div><dt>Gallery import method</dt><dd>{row.galleryImportMethod === "native_card_navigation" ? "Native card navigation; source Gallery asset unavailable" : "Source Gallery asset evidence"}</dd></div> : null}
+                      {row.galleryImportMethod ? <div><dt>Gallery import method</dt><dd>{row.galleryImportMethod === "native_card_navigation" ? (row.detailIdentityEvidence === "route_only_preview" ? "Native card navigation; detail route verified only (preview resource; media asset UUID unavailable)" : "Native card navigation; source Gallery asset unavailable") : "Source Gallery asset evidence"}</dd></div> : null}
                       <div><dt>Gallery asset UUID</dt><dd>{row.galleryAssetId ? <code>{row.galleryAssetId}</code> : "Not captured from Gallery"}</dd></div>
                       {row.detailSelectedAssetId ? <div><dt>Detail selected asset UUID</dt><dd><code>{row.detailSelectedAssetId}</code></dd></div> : null}
+                      <div><dt>Identity evidence</dt><dd>{row.galleryIdentityEvidence === "same_card_detail_link" || row.galleryIdentityEvidence === "detail_selected_asset_match"
+                        ? "Gallery and detail asset evidence verified; download/output provenance unverified"
+                        : row.detailSelectedAssetId
+                          ? "Detail route and selected rail asset UUID verified; download/output provenance unverified"
+                          : "Detail route verified only; media asset UUID and download/output provenance unverified"}</dd></div>
                       {row.galleryIdentityEvidence ? <div><dt>Gallery mapping evidence</dt><dd>{row.galleryIdentityEvidence === "same_card_detail_link" ? "Detail link observed on the same Gallery card" : "Detail selected asset matched the source card"}</dd></div> : null}
                       <div><dt>Thumbnail metadata</dt><dd>{row.thumbnail.available
                         ? `${row.thumbnail.width ?? "Unknown"} × ${row.thumbnail.height ?? "Unknown"}; ${row.thumbnail.fingerprint ? `fingerprint ${row.thumbnail.fingerprint}` : "no fingerprint"}`
@@ -1457,3 +1466,4 @@ export function FlowClipDownloads({
     </section>
   );
 }
+

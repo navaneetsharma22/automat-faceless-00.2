@@ -43,6 +43,8 @@ function createTraversalHarness(options: {
   busyAfterRestoreSnapshots?: number;
   useRealDetailReader?: boolean;
   detailThumbnailUrlForIndex?: (index: number) => string;
+  detailImageNaturalDimensions?: { width: number; height: number };
+  detailUrlOverride?: (clipUrl: string) => string;
   cardTitle?: string;
   scrollDoesNotMove?: boolean;
   offscreenCardIndex?: number;
@@ -314,6 +316,9 @@ function createTraversalHarness(options: {
                 const thumbUrl = options.detailThumbnailUrlForIndex
                   ? options.detailThumbnailUrlForIndex(clipIndex)
                   : `https://storage.googleapis.com/flow-content.google/video/${selectedAssets[clipIndex]}_upsampled?Signature=detail-secret-${clipIndex}`;
+                const detailPageUrl = options.detailUrlOverride
+                  ? options.detailUrlOverride(tabUrl)
+                  : tabUrl;
                 const detailDom = new JSDOM(
                   `<!doctype html><html><head><title>${title} | Google Flow</title></head><body>
                     <h1>${title}</h1>
@@ -323,9 +328,19 @@ function createTraversalHarness(options: {
                     <button aria-label="Download media" aria-expanded="false"></button>
                     <div role="menu" hidden><button role="menuitem">1080p Upscaled</button></div>
                   </body></html>`,
-                  { url: tabUrl, runScripts: "outside-only" },
+                  { url: detailPageUrl, runScripts: "outside-only" },
                 );
                 Object.defineProperty(detailDom.window, "crypto", { configurable: true, value: webcrypto });
+                if (options.detailImageNaturalDimensions) {
+                  const detailImg = detailDom.window.document.querySelector("img");
+                  if (detailImg) {
+                    Object.defineProperties(detailImg, {
+                      complete: { configurable: true, value: true },
+                      naturalWidth: { configurable: true, value: options.detailImageNaturalDimensions.width },
+                      naturalHeight: { configurable: true, value: options.detailImageNaturalDimensions.height },
+                    });
+                  }
+                }
                 detailDom.window.HTMLElement.prototype.getBoundingClientRect = () =>
                   ({ x: 0, y: 0, width: 320, height: 180, top: 0, right: 320, bottom: 180, left: 0, toJSON: () => ({}) }) as DOMRect;
                 detailDom.window.document
@@ -880,9 +895,9 @@ describe("Flow Gallery traversal production integration", () => {
       scanCompleteness: "complete", lastCompletedStage: "final_coverage_validation",
     });
     const rows = await repositories.listFlowClipImports();
-    expect(rows.map((row) => [row.title, row.clipId, row.detailSelectedAssetId])).toEqual([
-      ["White serpent gliding in swamp", clips[0], selectedAssets[0]],
-      ["White serpent gliding in swamp", clips[1], selectedAssets[1]],
+    expect(rows.map((row) => [row.title, row.clipId, row.detailSelectedAssetId, row.detailIdentityEvidence])).toEqual([
+      ["White serpent gliding in swamp", clips[0], undefined, "route_only_preview"],
+      ["White serpent gliding in swamp", clips[1], undefined, "route_only_preview"],
     ]);
     expect(JSON.stringify(rows)).not.toContain("detail-secret");
     expect(getDetailMenuClicks()).toBe(0);
@@ -902,8 +917,74 @@ describe("Flow Gallery traversal production integration", () => {
     harness.dispose();
   }, 15_000);
 
+  it("imports same-title routes with explicit route-only evidence for HTTPS ASB previews, then reimports without duplicates", async () => {
+    const harness = createTraversalHarness({
+      nonOverflowingTwoClips: true,
+      flowOrigin: true,
+      useRealDetailReader: true,
+      cardTitle: "White serpent gliding in swamp",
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/opaque-preview-token-${index}=s512`,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const { manager, repositories, getDetailMenuClicks } = await harness.setup();
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 1000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress).toMatchObject({
+      status: "completed", discovered: 2, imported: 2, alreadyPresent: 0,
+      unresolved: 0, routeOnlyCount: 2,
+    });
+    const routeOnlyRows = await repositories.listFlowClipImports();
+    expect(routeOnlyRows.map((row) => row.clipId)).toEqual(clips.slice(0, 2));
+    expect(routeOnlyRows.every((row) =>
+      row.detailSelectedAssetId === undefined &&
+      row.detailIdentityEvidence === "route_only_preview",
+    )).toBe(true);
+    expect(getDetailMenuClicks()).toBe(0);
+
+    await manager.startProjectVideoImport();
+    progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 1000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+    expect(progress).toMatchObject({ status: "completed", imported: 0, alreadyPresent: 2, unresolved: 0, routeOnlyCount: 2 });
+    expect(await repositories.listFlowClipImports()).toHaveLength(2);
+    expect(getDetailMenuClicks()).toBe(0);
+    harness.dispose();
+  }, 15_000);
+
+  it("refuses wrong-project detail identity when the selected item has a preview", async () => {
+    const harness = createTraversalHarness({
+      nonOverflowingTwoClips: true,
+      flowOrigin: true,
+      useRealDetailReader: true,
+      cardTitle: "White serpent gliding in swamp",
+      detailThumbnailUrlForIndex: () => "https://flow.google.com/asb/opaque-preview-token=s512",
+      detailUrlOverride: () => `https://flow.google.com/project/other-project/edit/${clips[0]}`,
+    });
+    const { manager, repositories, getDetailMenuClicks } = await harness.setup();
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 1000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress).toMatchObject({
+      status: "incomplete", discovered: 2, imported: 0, alreadyPresent: 0, unresolved: 1,
+      stopStage: "next_candidate_lookup", stopReason: "detail_route_identity_mismatch",
+    });
+    expect(await repositories.listFlowClipImports()).toHaveLength(0);
+    expect(getDetailMenuClicks()).toBe(0);
+    harness.dispose();
+  }, 15_000);
+
   it.each([
-    ["unsupported host", "https://flow.google.com/asb/opaque-token", "detail_selected_asset_host_unsupported"],
     ["empty thumbnail source", "", "detail_selected_thumbnail_source_missing"],
   ] as const)("blocks safely with an accurate bounded reason when the real detail reader sees %s", async (_label, url, expectedReason) => {
     const harness = createTraversalHarness({

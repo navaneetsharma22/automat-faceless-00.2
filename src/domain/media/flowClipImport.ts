@@ -19,6 +19,7 @@ export type FlowClipImportRecord = {
   galleryAssetId?: string;
   galleryIdentityEvidence?: "same_card_detail_link" | "detail_selected_asset_match";
   detailSelectedAssetId?: string;
+  detailIdentityEvidence?: "selected_asset_uuid" | "route_only_preview";
   thumbnail: FlowClipThumbnailMetadata;
   importedAt: number;
   updatedAt: number;
@@ -41,6 +42,9 @@ export const FlowClipImportRecordSchema: z.ZodType<FlowClipImportRecord> = z
       .enum(["same_card_detail_link", "detail_selected_asset_match"])
       .optional(),
     detailSelectedAssetId: z.string().uuid().optional(),
+    detailIdentityEvidence: z
+      .enum(["selected_asset_uuid", "route_only_preview"])
+      .optional(),
     thumbnail: FlowClipThumbnailMetadataSchema,
     importedAt: z.number().int().nonnegative(),
     updatedAt: z.number().int().nonnegative(),
@@ -62,10 +66,25 @@ export const FlowClipImportRecordSchema: z.ZodType<FlowClipImportRecord> = z
   .refine(
     (record) =>
       record.galleryImportMethod !== "native_card_navigation" ||
-      (record.detailSelectedAssetId !== undefined &&
+      (record.galleryAssetId === undefined &&
+        record.galleryIdentityEvidence === undefined &&
+        (record.detailSelectedAssetId !== undefined ||
+          record.detailIdentityEvidence === "route_only_preview")),
+    { message: "native_gallery_import_must_not_claim_source_asset_equality" },
+  )
+  .refine(
+    (record) =>
+      record.detailIdentityEvidence !== "route_only_preview" ||
+      (record.detailSelectedAssetId === undefined &&
         record.galleryAssetId === undefined &&
         record.galleryIdentityEvidence === undefined),
-    { message: "native_gallery_import_must_not_claim_source_asset_equality" },
+    { message: "route_only_import_must_not_claim_asset_identity" },
+  )
+  .refine(
+    (record) =>
+      record.detailIdentityEvidence !== "selected_asset_uuid" ||
+      record.detailSelectedAssetId !== undefined,
+    { message: "selected_asset_evidence_requires_asset_id" },
   )
   .refine(
     (record) =>

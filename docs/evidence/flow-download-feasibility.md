@@ -1313,3 +1313,27 @@ On the live Flow detail page (`/project/<id>/edit/<clipId>`) showing `White serp
 - **Scoped ESLint**: **PASS**.
 - **Production build (`tsc -b` + `node tools/build.mjs`)**: **PASS**, build ID **`automat-faceless-0.1.0-mx60e37q`** (8 JS bundles validated).
 - **Controlled two-clip live acceptance**: **NOT_RUN** (active browser session / Flow detail DOM / installed worker build unavailable).
+
+## Flow Downloads import identity boundary - 2 December 2026 (continuation)
+
+### Evidence and identity decision
+
+The supplied live detail probe reports exactly one selected rail button and one contained image; the image source exists, is loaded, and measures 512 x 288. Its source is HTTPS with an `/asb/` pathname and zero UUIDs. The hostname is truncated in the screenshot. Live DOM access was unavailable in this session, so the full hostname is **NOT_READ** and live acceptance is **NOT_RUN**.
+
+Source review of `inspectCurrentFlowClipInPage()` found only the validated project and clip route, title, thumbnail dimensions, and a thumbnail fingerprint. It exposes no video/media asset ID. The selected-rail reader validates one visible selected button and one image, then classifies its source as preview evidence. It does not convert UUID-looking thumbnail path segments or ASB tokens into video asset IDs. Existing `flowMediaIdFromImageUrl()` supports an exact `flow-content.google/image/<UUID>` image URL; `flowAsbTokenFromImageUrl()` supports exact `flow.google.com/asb/<token>` preview identity. Neither helper establishes a Flow video asset ID from the detail thumbnail.
+
+Import persists the route clip ID as the row identity and records `route_only_preview` when no authoritative media ID is available. Project, bound document, exact detail route, metadata route, selected-item uniqueness, and post-read route/connection checks remain required. Two distinct same-title clips therefore remain keyed by their distinct route clip IDs. Route-only persistence omits gallery/detail asset IDs; reimport clears a prior detail asset ID rather than retaining stale provenance. It does not establish download/output provenance.
+
+The interrupted draft accepted `/asb/` from any HTTPS hostname. This was narrowed: ASB previews are accepted only on the existing helper's supported `flow.google.com` host and supported port/path shape. Existing `storage.googleapis.com` and `flow-content.google` preview source support remains. Unknown hosts remain blocked; the screenshot does not authorize an allowlist expansion.
+
+### Offline verification
+
+- Focused Flow suites: **5 files / 120 tests PASS**, using the production selected-detail reader in serialized DOM fixtures. Coverage includes loaded HTTPS ASB preview with zero UUIDs, same-title distinct clips, route-only import and duplicate-free reimport, stale/ambiguous selection, wrong-project refusal, supported UUID-bearing preview paths remaining separate from asset identity, unsupported hosts, and no menu/quality clicks.
+- Typecheck: **PASS** (`npm run typecheck`).
+- Scoped ESLint: **PASS** (Flow import/download source and affected tests).
+- Scoped `git diff --check`: **PASS**.
+- Production package build: **PASS**; build ID `automat-faceless-0.1.0-mx65egc4`, eight JavaScript bundles validated. Existing chunk-size and connector inline-dynamic-import advisories remain.
+
+### Remaining evidence / live gate
+
+No actual selected-detail video media ID or authoritative association field was found in current repository evidence. To resolve that level, inspect the live selected item in its exact project, document, and clip route and record (1) the full thumbnail hostname and (2) any native detail metadata/DOM attribute that actually contains the video/media asset ID and proves its association with that selected clip. Do not use the preview URL, ASB token, thumbnail fingerprint, title, or rail position as a substitute. Until that evidence is available, the import is route-verified only and download/output provenance remains unverified. No menu/quality action, upscale, download, Generate, or provider mutation occurred.

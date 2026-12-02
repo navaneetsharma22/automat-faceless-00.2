@@ -7,6 +7,22 @@ export const FlowClipAssetIdentitySchema = z
   })
   .strict();
 
+export const FlowClipRouteIdentitySchema = z
+  .object({
+    status: z.literal("route_only"),
+    clipId: z.string().uuid(),
+    preview: z
+      .object({
+        protocol: z.literal("https:"),
+        pathType: z.enum(["asb", "uuid_path", "other"]),
+        loaded: z.boolean(),
+        width: z.number().int().nonnegative(),
+        height: z.number().int().nonnegative(),
+      })
+      .strict(),
+  })
+  .strict();
+
 export const FlowClipDownloadPointSchema = z
   .object({
     status: z.literal("ready"),
@@ -21,7 +37,7 @@ export async function prepareFlowClipDownloadInPage(
   projectId: string,
   clipId: string,
   expectedAssetId: string | null = null,
-  openMenu = false,
+  _openMenu = false,
   identityOnly = false,
 ): Promise<unknown> {
   const blocked = (reason: string) => ({ status: "blocked", reason });
@@ -32,6 +48,8 @@ export async function prepareFlowClipDownloadInPage(
     );
     return (
       url.origin === "https://flow.google.com" &&
+      !url.username &&
+      !url.password &&
       route?.[1] === projectId &&
       route[2]?.toLowerCase() === clipId.toLowerCase()
     );
@@ -51,21 +69,43 @@ export async function prepareFlowClipDownloadInPage(
       style.visibility !== "hidden"
     );
   };
-  const selectedAsset = (): { assetId?: string; reason?: string } => {
+  type SelectedDetailIdentity =
+    | { kind: "identity"; assetId: string }
+    | {
+        kind: "route_only";
+        clipId: string;
+        preview: {
+          protocol: "https:";
+          pathType: "asb" | "uuid_path" | "other";
+          loaded: boolean;
+          width: number;
+          height: number;
+        };
+      }
+    | { kind: "blocked"; reason: string };
+
+  const normalizedRouteClipId = clipId.toLowerCase();
+
+  /**
+   * Separates the detail route clip ID, the selected rail thumbnail preview URL,
+   * The thumbnail is never treated as the clip's video/media asset ID.
+   */
+  const selectedAsset = (): SelectedDetailIdentity => {
     const buttons = [
       ...document.querySelectorAll(
         'flow-navigation-rail-thumbnail button[aria-current="true"]',
       ),
     ].filter(visible);
     if (!buttons.length)
-      return { reason: "flow_clip_selected_rail_missing" as const };
+      return { kind: "blocked", reason: "flow_clip_selected_rail_missing" };
     if (buttons.length !== 1)
-      return { reason: "flow_clip_selected_rail_ambiguous" as const };
-    const images = [...buttons[0]!.querySelectorAll<HTMLImageElement>("img")];
+      return { kind: "blocked", reason: "flow_clip_selected_rail_ambiguous" };
+    const selectedButton = buttons[0]!;
+    const images = [...selectedButton.querySelectorAll<HTMLImageElement>("img")];
     if (!images.length)
-      return { reason: "flow_clip_selected_thumbnail_missing" as const };
+      return { kind: "blocked", reason: "flow_clip_selected_thumbnail_missing" };
     if (images.length !== 1)
-      return { reason: "flow_clip_selected_thumbnail_ambiguous" as const };
+      return { kind: "blocked", reason: "flow_clip_selected_thumbnail_ambiguous" };
     const image = images[0]!;
     const imageStyle = getComputedStyle(image);
     if (
@@ -75,60 +115,88 @@ export async function prepareFlowClipDownloadInPage(
       imageStyle.visibility === "hidden" ||
       imageStyle.visibility === "collapse"
     )
-      return { reason: "flow_clip_selected_thumbnail_hidden" as const };
+      return { kind: "blocked", reason: "flow_clip_selected_thumbnail_hidden" };
     const rawCurrentSrc = image.currentSrc?.trim() ?? "";
     const rawAttrSrc = image.getAttribute("src")?.trim() ?? "";
     const rawAttrSrcset = image.getAttribute("srcset")?.trim() ?? "";
     const rawSource = rawCurrentSrc || (rawAttrSrc ? image.src : "");
     if (!rawSource)
       return {
+        kind: "blocked",
         reason:
           rawAttrSrcset || image.complete === false
-            ? ("flow_clip_selected_thumbnail_source_loading" as const)
-            : ("flow_clip_selected_thumbnail_source_missing" as const),
+            ? "flow_clip_selected_thumbnail_source_loading"
+            : "flow_clip_selected_thumbnail_source_missing",
       };
     try {
       const imageUrl = new URL(rawSource);
       if (imageUrl.username || imageUrl.password)
-        return { reason: "flow_clip_selected_asset_source_invalid" as const };
+        return { kind: "blocked", reason: "flow_clip_selected_asset_source_invalid" };
       if (imageUrl.protocol !== "https:")
         return {
-          reason: "flow_clip_selected_asset_scheme_unsupported" as const,
+          kind: "blocked",
+          reason: "flow_clip_selected_asset_scheme_unsupported",
         };
-      if (
-        !["storage.googleapis.com", "flow-content.google"].includes(
+      const hasSupportedPort = !imageUrl.port || imageUrl.port === "443";
+      const isSupportedAssetHost =
+        ["storage.googleapis.com", "flow-content.google"].includes(
           imageUrl.hostname,
-        )
-      )
+        ) && hasSupportedPort;
+      const isAsbPreviewPath = /^\/(?:u\/\d+\/)?asb\/[A-Za-z0-9_-]{1,2048}(?:=s\d+(?:-rw)?)?$/.test(
+        imageUrl.pathname,
+      );
+      // Existing Flow ASB identity helpers support only flow.google.com. The
+      // thumbnail remains preview evidence; an unknown hostname is not enough
+      // to expand the accepted source set.
+      const isSupportedAsbPreview =
+        imageUrl.hostname === "flow.google.com" &&
+        hasSupportedPort &&
+        isAsbPreviewPath;
+      if (!isSupportedAssetHost && !isSupportedAsbPreview)
         return {
-          reason: "flow_clip_selected_asset_host_unsupported" as const,
+          kind: "blocked",
+          reason: "flow_clip_selected_asset_host_unsupported",
         };
-      const ids = [
-        ...new Set(
-          imageUrl.pathname
-            .match(
-              /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,
-            )
-            ?.map((id) => id.toLowerCase()) ?? [],
-        ),
-      ];
-      if (!ids.length)
-        return { reason: "flow_clip_selected_asset_id_missing" as const };
-      if (ids.length !== 1)
-        return { reason: "flow_clip_selected_asset_id_ambiguous" as const };
-      return { assetId: ids[0]! };
+      if (isSupportedAssetHost || isSupportedAsbPreview)
+        return {
+          kind: "route_only",
+          clipId: normalizedRouteClipId,
+          preview: {
+            protocol: "https:",
+            pathType: isAsbPreviewPath
+              ? "asb"
+              : /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(imageUrl.pathname)
+                ? "uuid_path"
+                : "other",
+            loaded: image.complete && image.naturalWidth > 0 && image.naturalHeight > 0,
+            width: Math.max(0, Math.round(image.naturalWidth)),
+            height: Math.max(0, Math.round(image.naturalHeight)),
+          },
+        };
+      return { kind: "blocked", reason: "flow_clip_selected_asset_source_invalid" };
     } catch {
-      return { reason: "flow_clip_selected_asset_source_invalid" as const };
+      return { kind: "blocked", reason: "flow_clip_selected_asset_source_invalid" };
     }
   };
   if (!routeMatches()) return blocked("flow_clip_detail_route_mismatch");
   const selected = selectedAsset();
-  if (!selected.assetId)
+  if (selected.kind === "blocked")
     return blocked(
       identityOnly
-        ? selected.reason ?? "flow_clip_selected_asset_unavailable"
+        ? selected.reason
         : "flow_clip_selected_asset_unavailable",
     );
+  if (selected.kind === "route_only") {
+    if (!identityOnly)
+      return blocked("flow_clip_selected_asset_identity_unverified");
+    if (expectedAssetId)
+      return blocked("flow_clip_selected_asset_identity_unverified");
+    return {
+      status: "route_only",
+      clipId: selected.clipId,
+      preview: selected.preview,
+    };
+  }
   const assetId = selected.assetId;
   if (expectedAssetId && assetId !== expectedAssetId)
     return blocked("flow_clip_selected_asset_changed");
@@ -143,11 +211,14 @@ export async function prepareFlowClipDownloadInPage(
   if (controls.length !== 1 || controls[0]!.disabled)
     return blocked("flow_clip_download_control_unavailable");
   const trigger = controls[0]!;
-  if (openMenu && trigger.getAttribute("aria-expanded") !== "true")
+  if (_openMenu && trigger.getAttribute("aria-expanded") !== "true")
     trigger.click();
 
   const findPoint = () => {
-    if (!routeMatches() || selectedAsset().assetId !== assetId)
+    if (!routeMatches())
+      return blocked("flow_clip_selected_asset_changed");
+    const current = selectedAsset();
+    if (current.kind !== "identity" || current.assetId !== assetId)
       return blocked("flow_clip_selected_asset_changed");
     if (
       !trigger.isConnected ||
@@ -194,7 +265,7 @@ export async function prepareFlowClipDownloadInPage(
     return { status: "ready", assetId, x, y };
   };
   const ready = findPoint();
-  if (ready || !openMenu)
+  if (ready || !_openMenu)
     return ready ?? blocked("flow_detail_download_menu_not_ready");
   return new Promise((resolve) => {
     const observer = new MutationObserver(() => {

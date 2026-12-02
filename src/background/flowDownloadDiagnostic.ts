@@ -15,7 +15,12 @@ import {
   inspectCurrentFlowClipInPage,
 } from "../platforms/flow/clipImport";
 import { inspectFlowClipDownloadMenuInPage } from "../platforms/flow/clipDownloadProof";
-import { FlowClipAssetIdentitySchema, FlowClipDownloadPointSchema, prepareFlowClipDownloadInPage } from "../platforms/flow/clipDownload";
+import {
+  FlowClipAssetIdentitySchema,
+  FlowClipDownloadPointSchema,
+  FlowClipRouteIdentitySchema,
+  prepareFlowClipDownloadInPage,
+} from "../platforms/flow/clipDownload";
 import {
   FlowProjectVideosImportProgressSchema,
   FlowProjectVideosPageResultSchema,
@@ -88,7 +93,6 @@ class FlowProjectVideoConnectionError extends Error {
     super(message);
   }
 }
-
 function safeConnectionDiagnosticCode(value: unknown, fallback: string) {
   return typeof value === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(value)
     ? value
@@ -1435,6 +1439,8 @@ export function createFlowDownloadDiagnosticManager(
   const selectedAssetFailureCode = (assetResultValue: unknown) => {
     if (assetResultValue === undefined)
       return "flow_project_video_import_detail_selected_asset_result_missing";
+    if (FlowClipRouteIdentitySchema.safeParse(assetResultValue).success)
+      return "flow_project_video_import_detail_route_identity_only";
     const assetReason =
       assetResultValue &&
       typeof assetResultValue === "object" &&
@@ -1493,7 +1499,8 @@ export function createFlowDownloadDiagnosticManager(
           title: string;
           thumbnail: FlowClipThumbnailMetadata;
           galleryImportMethod: "native_card_navigation";
-          detailSelectedAssetId: string;
+          detailSelectedAssetId?: string;
+          detailIdentityEvidence: "selected_asset_uuid" | "route_only_preview";
         }
       | undefined;
     let restorationFailure: FlowProjectVideosImportProgress["restorationWarning"];
@@ -1838,6 +1845,9 @@ export function createFlowDownloadDiagnosticManager(
         const selectedAsset = FlowClipAssetIdentitySchema.safeParse(
           assetResult[0]?.result,
         );
+        const selectedRouteOnly = FlowClipRouteIdentitySchema.safeParse(
+          assetResult[0]?.result,
+        );
         if (
           !metadata.success
         ) {
@@ -1861,7 +1871,20 @@ export function createFlowDownloadDiagnosticManager(
           await sleepForImport(150);
           continue;
         }
-        if (!selectedAsset.success) {
+        if (
+          selectedRouteOnly.success &&
+          (selectedRouteOnly.data.clipId.toLowerCase() !== connectedIdentity.clipId ||
+            selectedRouteOnly.data.clipId.toLowerCase() !==
+              metadata.data.clipId.toLowerCase())
+        ) {
+          detailDocumentRead = false;
+          stableIdentityReads = 0;
+          previousStableRead = "";
+          detailReadFailure = "flow_project_video_import_detail_route_identity_mismatch";
+          await sleepForImport(150);
+          continue;
+        }
+        if (!selectedAsset.success && !selectedRouteOnly.success) {
           detailDocumentRead = false;
           stableIdentityReads = 0;
           previousStableRead = "";
@@ -1936,21 +1959,35 @@ export function createFlowDownloadDiagnosticManager(
         }
         detailDocumentRead = true;
         detailReadFailure = "flow_project_video_import_detail_identity_unstable";
-        const stableRead = `${connectedIdentity.detailUrl}:${connectedIdentity.clipId}:${selectedAsset.data.assetId}:${detailTarget.binding.documentId}`;
+        const detailIdentityKey = selectedAsset.success
+          ? `asset:${selectedAsset.data.assetId}`
+          : `route_only:${selectedRouteOnly.data!.preview.pathType}:${selectedRouteOnly.data!.preview.loaded}:${selectedRouteOnly.data!.preview.width}x${selectedRouteOnly.data!.preview.height}`;
+        const stableRead = `${connectedIdentity.detailUrl}:${connectedIdentity.clipId}:${detailIdentityKey}:${detailTarget.binding.documentId}`;
         stableIdentityReads = stableRead === previousStableRead
           ? stableIdentityReads + 1
           : 1;
         previousStableRead = stableRead;
         if (stableIdentityReads >= 2) {
-          resolved = {
-            projectId,
-            clipId: connectedIdentity.clipId,
-            detailUrl: connectedIdentity.detailUrl,
-            title: metadata.data.title || candidate.card.title,
-            thumbnail: metadata.data.thumbnail,
-            galleryImportMethod: "native_card_navigation",
-            detailSelectedAssetId: selectedAsset.data.assetId,
-          };
+          resolved = selectedAsset.success
+            ? {
+                projectId,
+                clipId: connectedIdentity.clipId,
+                detailUrl: connectedIdentity.detailUrl,
+                title: metadata.data.title || candidate.card.title,
+                thumbnail: metadata.data.thumbnail,
+                galleryImportMethod: "native_card_navigation",
+                detailSelectedAssetId: selectedAsset.data.assetId,
+                detailIdentityEvidence: "selected_asset_uuid",
+              }
+            : {
+                projectId,
+                clipId: connectedIdentity.clipId,
+                detailUrl: connectedIdentity.detailUrl,
+                title: metadata.data.title || candidate.card.title,
+                thumbnail: metadata.data.thumbnail,
+                galleryImportMethod: "native_card_navigation",
+                detailIdentityEvidence: "route_only_preview",
+              };
           detailReadCompleted = true;
           break;
         }
@@ -2313,6 +2350,8 @@ export function createFlowDownloadDiagnosticManager(
           break;
         }
         job.nativeCandidates.delete(candidateKey);
+        const routeOnlyResolved =
+          resolved.clip.detailIdentityEvidence === "route_only_preview";
         job.progress = {
           ...job.progress,
           imported: Math.min(
@@ -2323,6 +2362,14 @@ export function createFlowDownloadDiagnosticManager(
             FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS,
             job.progress.alreadyPresent + (saved.reimported ? 1 : 0),
           ),
+          ...(routeOnlyResolved
+            ? {
+                routeOnlyCount: Math.min(
+                  FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS,
+                  (job.progress.routeOnlyCount ?? 0) + 1,
+                ),
+              }
+            : {}),
         };
         completeStage("next_candidate_lookup");
         recordRestorationWarning(resolved.restorationWarning);

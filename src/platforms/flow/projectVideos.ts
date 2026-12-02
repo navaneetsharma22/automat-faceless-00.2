@@ -102,6 +102,7 @@ export const FlowProjectVideosImportProgressSchema = z
     openAttempts: z.number().int().nonnegative().max(200).optional(),
     imported: z.number().int().nonnegative().max(200),
     alreadyPresent: z.number().int().nonnegative().max(200),
+    routeOnlyCount: z.number().int().nonnegative().max(200).optional(),
     unresolved: z.number().int().nonnegative().max(200),
     scanCompleteness: z.enum(["pending", "complete", "incomplete"]),
     cancelRequested: z.boolean(),

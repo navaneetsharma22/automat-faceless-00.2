@@ -1,6 +1,7 @@
 import { JSDOM } from "jsdom";
 import { describe, expect, it, vi } from "vitest";
 import {
+  FlowClipImportRecordSchema,
   flowClipImportId,
   flowClipImportRouteMatches,
 } from "../../src/domain/media/flowClipImport";
@@ -156,7 +157,11 @@ describe("Flow detail clip import proof of concept", () => {
       `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://storage.googleapis.com/flow-content.google/video/${detailAsset}_upsampled"></button></flow-navigation-rail-thumbnail>`,
     );
     const afterRail = await serializedAssetReader("project-test", clipOne, null, false, true);
-    expect(afterRail).toEqual({ status: "identity", assetId: detailAsset });
+    expect(afterRail).toMatchObject({
+      status: "route_only",
+      clipId: clipOne,
+      preview: { pathType: "uuid_path" },
+    });
     dom.window.history.pushState({}, "", `/project/project-test`);
     expect(await serializedMetadataReader()).toBeUndefined();
     dom.window.close();
@@ -169,12 +174,12 @@ describe("Flow detail clip import proof of concept", () => {
       {
         url: `https://flow.google.com/project/project-test/edit/${clipOne}`,
         src: `https://storage.googleapis.com/ai-sandbox-videofx/image/${assetA}?Signature=secret-token-a`,
-        expectedAsset: assetA,
+        expectedPathType: "uuid_path",
       },
       {
         url: `https://flow.google.com/u/0/project/project-test/edit/${clipTwo}`,
         src: `https://flow-content.google/video/${assetB}?token=secret-token-b`,
-        expectedAsset: assetB,
+        expectedPathType: "uuid_path",
       },
     ];
     for (const testCase of cases) {
@@ -201,7 +206,11 @@ describe("Flow detail clip import proof of concept", () => {
       ) as (...args: [string, string, null, boolean, boolean]) => Promise<unknown>;
       const targetClip = testCase.url.endsWith(clipOne) ? clipOne : clipTwo;
       const result = await serializedAssetReader("project-test", targetClip, null, false, true);
-      expect(result).toEqual({ status: "identity", assetId: testCase.expectedAsset });
+      expect(result).toMatchObject({
+        status: "route_only",
+        clipId: targetClip,
+        preview: { pathType: testCase.expectedPathType },
+      });
       expect(JSON.stringify(result)).not.toContain("secret-token");
       expect(downloadClick).not.toHaveBeenCalled();
       expect(qualityClick).not.toHaveBeenCalled();
@@ -254,23 +263,18 @@ describe("Flow detail clip import proof of concept", () => {
       },
       {
         name: "untrusted host with UUID rejected",
-        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow.google.com/asb/${assetA}"></button></flow-navigation-rail-thumbnail>`,
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://untrusted.example/video/${assetA}"></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_asset_host_unsupported",
+      },
+      {
+        name: "non-/asb/ path on flow.google.com rejected",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow.google.com/thumb/${assetA}"></button></flow-navigation-rail-thumbnail>`,
         expectedReason: "flow_clip_selected_asset_host_unsupported",
       },
       {
         name: "URL credentials rejected",
         html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://user:pass@flow-content.google/video/${assetA}"></button></flow-navigation-rail-thumbnail>`,
         expectedReason: "flow_clip_selected_asset_source_invalid",
-      },
-      {
-        name: "missing UUID on supported host",
-        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow-content.google/video/thumbnail"></button></flow-navigation-rail-thumbnail>`,
-        expectedReason: "flow_clip_selected_asset_id_missing",
-      },
-      {
-        name: "ambiguous multiple UUIDs in path",
-        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow-content.google/video/${assetA}/${assetB}"></button></flow-navigation-rail-thumbnail>`,
-        expectedReason: "flow_clip_selected_asset_id_ambiguous",
       },
       {
         name: "ambiguous active rail buttons",
@@ -301,5 +305,109 @@ describe("Flow detail clip import proof of concept", () => {
       });
       dom.window.close();
     }
+  });
+
+  it("keeps ASB thumbnail previews separate from route identity and refuses unsupported hosts and wrong projects", async () => {
+    const runSerialized = async (html: string, options: { url?: string; project?: string } = {}) => {
+      const dom = new JSDOM(html, {
+        url: options.url ?? `https://flow.google.com/project/project-test/edit/${clipOne}`,
+        runScripts: "outside-only",
+      });
+      dom.window.HTMLElement.prototype.getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 160, height: 90, top: 0, right: 160, bottom: 90, left: 0, toJSON: () => ({}) }) as DOMRect;
+      const serialized = dom.window.eval(
+        `(${prepareFlowClipDownloadInPage.toString()})`,
+      ) as (...args: [string, string, string | null, boolean, boolean]) => Promise<unknown>;
+      const result = await serialized(options.project ?? "project-test", clipOne, null, false, true);
+      dom.window.close();
+      return result;
+    };
+
+    expect(
+      await runSerialized(
+        `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow.google.com/asb/opaque-token=s512"></button></flow-navigation-rail-thumbnail>`,
+      ),
+    ).toMatchObject({ status: "route_only", clipId: clipOne, preview: { pathType: "asb" } });
+    expect(
+      await runSerialized(
+        `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://unreported-host.example/asb/opaque-token=s512"></button></flow-navigation-rail-thumbnail>`,
+      ),
+    ).toEqual({ status: "blocked", reason: "flow_clip_selected_asset_host_unsupported" });
+    expect(
+      await runSerialized(
+        `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://storage.googleapis.com/flow-content.google/video/${clipOne}_preview"></button></flow-navigation-rail-thumbnail>`,
+      ),
+    ).toMatchObject({ status: "route_only", clipId: clipOne, preview: { pathType: "uuid_path" } });
+    expect(
+      await runSerialized(
+        `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow.google.com/asb/opaque-token"></button></flow-navigation-rail-thumbnail>`,
+        { project: "other-project" },
+      ),
+    ).toEqual({ status: "blocked", reason: "flow_clip_detail_route_mismatch" });
+  });
+
+  it("validates route-only schema constraints and clears stale asset identity on route-only reimport", async () => {
+    const assetA = "d8d91f05-e14d-4e15-964f-104981510af6";
+    const baseRecord = {
+      id: flowClipImportId("project-test", clipOne),
+      projectId: "project-test",
+      clipId: clipOne,
+      title: "White serpent gliding in swamp",
+      detailUrl: `https://flow.google.com/project/project-test/edit/${clipOne}`,
+      thumbnail: { available: true, width: 512, height: 288 },
+      importedAt: 100,
+      updatedAt: 100,
+    };
+
+    expect(
+      FlowClipImportRecordSchema.safeParse({
+        ...baseRecord,
+        galleryImportMethod: "native_card_navigation",
+        detailIdentityEvidence: "route_only_preview",
+      }).success,
+    ).toBe(true);
+    expect(
+      FlowClipImportRecordSchema.safeParse({
+        ...baseRecord,
+        galleryImportMethod: "native_card_navigation",
+        detailSelectedAssetId: assetA,
+        detailIdentityEvidence: "route_only_preview",
+      }).success,
+    ).toBe(false);
+    expect(
+      FlowClipImportRecordSchema.safeParse({
+        ...baseRecord,
+        galleryImportMethod: "native_card_navigation",
+        detailIdentityEvidence: "selected_asset_uuid",
+      }).success,
+    ).toBe(false);
+
+    let now = 200;
+    const repositories = new ExtensionRepositories(createMemoryRepositoryDatabase(), () => now);
+    await repositories.upsertFlowClipImport({
+      projectId: "project-test",
+      clipId: clipOne,
+      title: "White serpent gliding in swamp",
+      detailUrl: `https://flow.google.com/project/project-test/edit/${clipOne}`,
+      galleryImportMethod: "native_card_navigation",
+      detailSelectedAssetId: assetA,
+      detailIdentityEvidence: "selected_asset_uuid",
+      thumbnail: { available: true, width: 512, height: 288 },
+    });
+    now = 300;
+    const reimported = await repositories.upsertFlowClipImport({
+      projectId: "project-test",
+      clipId: clipOne,
+      title: "White serpent gliding in swamp",
+      detailUrl: `https://flow.google.com/project/project-test/edit/${clipOne}`,
+      galleryImportMethod: "native_card_navigation",
+      detailIdentityEvidence: "route_only_preview",
+      thumbnail: { available: true, width: 512, height: 288 },
+    });
+
+    expect(reimported.reimported).toBe(true);
+    expect(reimported.record.detailSelectedAssetId).toBeUndefined();
+    expect(reimported.record.detailIdentityEvidence).toBe("route_only_preview");
+    expect(await repositories.listFlowClipImports()).toHaveLength(1);
   });
 });

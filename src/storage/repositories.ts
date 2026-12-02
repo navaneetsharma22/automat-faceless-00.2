@@ -972,6 +972,13 @@ export class ExtensionRepositories {
     return this.tables.transaction(["flowClipImports"], async () => {
       const previous = await this.tables.flowClipImports.get(id);
       const timestamp = this.now();
+      const preservePreviousDetailIdentity =
+        previous &&
+        input.detailIdentityEvidence !== "route_only_preview" &&
+        (input.galleryImportMethod === undefined ||
+          (input.detailSelectedAssetId === undefined &&
+            previous.detailSelectedAssetId !== undefined &&
+            input.galleryImportMethod === "native_card_navigation"));
       const record = FlowClipImportRecordSchema.parse({
         ...(previous?.galleryAssetId &&
         input.galleryAssetId === undefined &&
@@ -981,17 +988,32 @@ export class ExtensionRepositories {
               galleryIdentityEvidence: previous.galleryIdentityEvidence,
             }
           : {}),
-        ...(previous && input.galleryImportMethod === undefined
+        ...(preservePreviousDetailIdentity
           ? {
-              ...(previous.galleryImportMethod
+              ...(previous.galleryImportMethod &&
+              input.galleryImportMethod === undefined
                 ? { galleryImportMethod: previous.galleryImportMethod }
                 : {}),
               ...(previous.detailSelectedAssetId
                 ? { detailSelectedAssetId: previous.detailSelectedAssetId }
                 : {}),
+              ...(previous.detailIdentityEvidence
+                ? { detailIdentityEvidence: previous.detailIdentityEvidence }
+                : previous.detailSelectedAssetId
+                  ? { detailIdentityEvidence: "selected_asset_uuid" as const }
+                  : {}),
             }
           : {}),
         ...input,
+        ...(preservePreviousDetailIdentity &&
+        previous.detailSelectedAssetId &&
+        input.detailSelectedAssetId === undefined
+          ? {
+              detailSelectedAssetId: previous.detailSelectedAssetId,
+              detailIdentityEvidence:
+                previous.detailIdentityEvidence ?? "selected_asset_uuid",
+            }
+          : {}),
         id,
         importedAt: previous?.importedAt ?? timestamp,
         updatedAt: timestamp,

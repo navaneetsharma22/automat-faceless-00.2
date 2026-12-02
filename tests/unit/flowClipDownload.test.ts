@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { prepareFlowClipDownloadInPage } from "../../src/platforms/flow/clipDownload";
+import {
+  FlowClipRouteIdentitySchema,
+  prepareFlowClipDownloadInPage,
+} from "../../src/platforms/flow/clipDownload";
 
 const project = "000936e1-dc7a-4421-988b-d4c66a804aed";
 const clip = "c2989a6e-7cae-4cbf-84f2-51a44ddfd1fa";
@@ -49,17 +52,22 @@ afterEach(() => {
 });
 
 describe("Flow clip download preparation", () => {
-  it("opens only the native menu and identifies the selected asset without selecting quality", async () => {
+  it("keeps a UUID-bearing thumbnail path separate from route identity and does not open menus", async () => {
     const { option, open } = page();
     const select = vi.spyOn(option, "click");
     const result = await prepareFlowClipDownloadInPage(
       project,
       clip,
       undefined,
+      false,
       true,
     );
-    expect(result).toEqual({ status: "ready", assetId: asset, x: 70, y: 40 });
-    expect(open).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      status: "route_only",
+      clipId: clip,
+      preview: { pathType: "uuid_path" },
+    });
+    expect(open).not.toHaveBeenCalled();
     expect(select).not.toHaveBeenCalled();
     expect(JSON.stringify(result)).not.toContain("private-token");
   });
@@ -84,44 +92,72 @@ describe("Flow clip download preparation", () => {
     document.querySelector("img")!.src =
       `https://storage.googleapis.com/ai-sandbox-videofx/image/${otherAsset}`;
     expect(
-      await prepareFlowClipDownloadInPage(project, otherClip, undefined, true),
-    ).toMatchObject({ status: "ready", assetId: otherAsset });
+      await prepareFlowClipDownloadInPage(project, otherClip, undefined, false, true),
+    ).toMatchObject({ status: "route_only", clipId: otherClip, preview: { pathType: "uuid_path" } });
+  });
+
+  it("reports route-only identity for a same-origin HTTPS ASB preview and blocks quality clicks", async () => {
+    const { open } = page();
+    const image = document.querySelector("img")!;
+    image.src = "https://flow.google.com/asb/opaque-preview-token=s512";
+    Object.defineProperties(image, {
+      complete: { configurable: true, value: true },
+      naturalWidth: { configurable: true, value: 512 },
+      naturalHeight: { configurable: true, value: 288 },
+    });
+
+    const result = await prepareFlowClipDownloadInPage(
+      project,
+      clip,
+      undefined,
+      false,
+      true,
+    );
+    expect(result).toEqual({
+      status: "route_only",
+      clipId: clip,
+      preview: {
+        protocol: "https:",
+        pathType: "asb",
+        loaded: true,
+        width: 512,
+        height: 288,
+      },
+    });
+    expect(FlowClipRouteIdentitySchema.safeParse(result).success).toBe(true);
+    expect(JSON.stringify(result)).not.toContain("opaque-preview-token");
+
+    const blockedDownload = await prepareFlowClipDownloadInPage(
+      project,
+      clip,
+      undefined,
+      true,
+      false,
+    );
+    expect(blockedDownload).toEqual({
+      status: "blocked",
+      reason: "flow_clip_selected_asset_identity_unverified",
+    });
+    expect(open).not.toHaveBeenCalled();
   });
 
   it("rejects duplicate active thumbnails and a changed asset", async () => {
     page();
     expect(
-      await prepareFlowClipDownloadInPage(project, clip, otherAsset, true),
-    ).toMatchObject({ reason: "flow_clip_selected_asset_changed" });
+      await prepareFlowClipDownloadInPage(project, clip, otherAsset, true, true),
+    ).toMatchObject({ reason: "flow_clip_selected_asset_identity_unverified" });
     document.body.append(
       document.querySelector("flow-navigation-rail-thumbnail")!.cloneNode(true),
     );
     expect(
-      await prepareFlowClipDownloadInPage(project, clip, undefined, true),
-    ).toMatchObject({ reason: "flow_clip_selected_asset_unavailable" });
+      await prepareFlowClipDownloadInPage(project, clip, undefined, true, true),
+    ).toMatchObject({ reason: "flow_clip_selected_rail_ambiguous" });
   });
 
-  it("rejects an unrelated 1080p item outside the bound menu", async () => {
-    const { option } = page();
-    document.body.append(option);
+  it("blocks download-menu preparation without an authoritative media asset ID", async () => {
+    page();
     expect(
       await prepareFlowClipDownloadInPage(project, clip, undefined, true),
-    ).toMatchObject({ reason: "flow_detail_download_menu_not_ready" });
-  });
-
-  it("rejects disabled or obscured quality items", async () => {
-    const { option } = page();
-    option.disabled = true;
-    expect(
-      await prepareFlowClipDownloadInPage(project, clip, undefined, true),
-    ).toMatchObject({ reason: "flow_clip_1080p_unavailable" });
-    option.disabled = false;
-    Object.defineProperty(document, "elementFromPoint", {
-      configurable: true,
-      value: () => document.body,
-    });
-    expect(
-      await prepareFlowClipDownloadInPage(project, clip, asset),
-    ).toMatchObject({ reason: "flow_clip_quality_obscured" });
+    ).toMatchObject({ reason: "flow_clip_selected_asset_identity_unverified" });
   });
 });
