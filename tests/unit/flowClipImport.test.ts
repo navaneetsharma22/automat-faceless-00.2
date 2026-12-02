@@ -161,4 +161,145 @@ describe("Flow detail clip import proof of concept", () => {
     expect(await serializedMetadataReader()).toBeUndefined();
     dom.window.close();
   });
+
+  it("extracts supported selected rail sources without touching menu controls or leaking query tokens", async () => {
+    const assetA = "d8d91f05-e14d-4e15-964f-104981510af6";
+    const assetB = "5a796d9e-5c1a-414a-a961-ed77e35c78a3";
+    const cases = [
+      {
+        url: `https://flow.google.com/project/project-test/edit/${clipOne}`,
+        src: `https://storage.googleapis.com/ai-sandbox-videofx/image/${assetA}?Signature=secret-token-a`,
+        expectedAsset: assetA,
+      },
+      {
+        url: `https://flow.google.com/u/0/project/project-test/edit/${clipTwo}`,
+        src: `https://flow-content.google/video/${assetB}?token=secret-token-b`,
+        expectedAsset: assetB,
+      },
+    ];
+    for (const testCase of cases) {
+      const dom = new JSDOM(
+        `<flow-navigation-rail-thumbnail>
+          <button aria-current="true"><img src="${testCase.src}"></button>
+        </flow-navigation-rail-thumbnail>
+        <button aria-label="Download media" aria-expanded="false"></button>
+        <div role="menu" hidden><button role="menuitem">1080p Upscaled</button></div>`,
+        { url: testCase.url, runScripts: "outside-only" },
+      );
+      dom.window.HTMLElement.prototype.getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 160, height: 90, top: 0, right: 160, bottom: 90, left: 0, toJSON: () => ({}) }) as DOMRect;
+      const downloadClick = vi.fn();
+      const qualityClick = vi.fn();
+      dom.window.document
+        .querySelector('[aria-label="Download media"]')!
+        .addEventListener("click", downloadClick);
+      dom.window.document
+        .querySelector('[role="menuitem"]')!
+        .addEventListener("click", qualityClick);
+      const serializedAssetReader = dom.window.eval(
+        `(${prepareFlowClipDownloadInPage.toString()})`,
+      ) as (...args: [string, string, null, boolean, boolean]) => Promise<unknown>;
+      const targetClip = testCase.url.endsWith(clipOne) ? clipOne : clipTwo;
+      const result = await serializedAssetReader("project-test", targetClip, null, false, true);
+      expect(result).toEqual({ status: "identity", assetId: testCase.expectedAsset });
+      expect(JSON.stringify(result)).not.toContain("secret-token");
+      expect(downloadClick).not.toHaveBeenCalled();
+      expect(qualityClick).not.toHaveBeenCalled();
+      dom.window.close();
+    }
+  });
+
+  it("distinguishes missing, loading, hidden, untrusted-scheme, untrusted-host, credential, and ambiguous selected rail thumbnails", async () => {
+    const assetA = "d8d91f05-e14d-4e15-964f-104981510af6";
+    const assetB = "5a796d9e-5c1a-414a-a961-ed77e35c78a3";
+    const scenarios: Array<{
+      name: string;
+      html: string;
+      prepare?: (dom: JSDOM) => void;
+      expectedReason: string;
+    }> = [
+      {
+        name: "missing src attribute",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_thumbnail_source_missing",
+      },
+      {
+        name: "empty src attribute does not resolve location.href",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src=""></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_thumbnail_source_missing",
+      },
+      {
+        name: "srcset loading without currentSrc",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img srcset="https://flow-content.google/video/${assetA} 1x"></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_thumbnail_source_loading",
+      },
+      {
+        name: "incomplete image without currentSrc",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img></button></flow-navigation-rail-thumbnail>`,
+        prepare: (dom) => {
+          const img = dom.window.document.querySelector("img")!;
+          Object.defineProperty(img, "complete", { value: false });
+        },
+        expectedReason: "flow_clip_selected_thumbnail_source_loading",
+      },
+      {
+        name: "hidden thumbnail image",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img style="display:none" src="https://flow-content.google/video/${assetA}"></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_thumbnail_hidden",
+      },
+      {
+        name: "blob scheme rejected",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="blob:https://flow.google.com/${assetA}"></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_asset_scheme_unsupported",
+      },
+      {
+        name: "untrusted host with UUID rejected",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow.google.com/asb/${assetA}"></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_asset_host_unsupported",
+      },
+      {
+        name: "URL credentials rejected",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://user:pass@flow-content.google/video/${assetA}"></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_asset_source_invalid",
+      },
+      {
+        name: "missing UUID on supported host",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow-content.google/video/thumbnail"></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_asset_id_missing",
+      },
+      {
+        name: "ambiguous multiple UUIDs in path",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow-content.google/video/${assetA}/${assetB}"></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_asset_id_ambiguous",
+      },
+      {
+        name: "ambiguous active rail buttons",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow-content.google/video/${assetA}"></button><button aria-current="true"><img src="https://flow-content.google/video/${assetB}"></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_rail_ambiguous",
+      },
+      {
+        name: "ambiguous thumbnail images inside active button",
+        html: `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow-content.google/video/${assetA}"><img src="https://flow-content.google/video/${assetB}"></button></flow-navigation-rail-thumbnail>`,
+        expectedReason: "flow_clip_selected_thumbnail_ambiguous",
+      },
+    ];
+    for (const scenario of scenarios) {
+      const dom = new JSDOM(scenario.html, {
+        url: `https://flow.google.com/project/project-test/edit/${clipOne}`,
+        runScripts: "outside-only",
+      });
+      dom.window.HTMLElement.prototype.getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 160, height: 90, top: 0, right: 160, bottom: 90, left: 0, toJSON: () => ({}) }) as DOMRect;
+      scenario.prepare?.(dom);
+      const serializedAssetReader = dom.window.eval(
+        `(${prepareFlowClipDownloadInPage.toString()})`,
+      ) as (...args: [string, string, null, boolean, boolean]) => Promise<unknown>;
+      const result = await serializedAssetReader("project-test", clipOne, null, false, true);
+      expect(result, scenario.name).toEqual({
+        status: "blocked",
+        reason: scenario.expectedReason,
+      });
+      dom.window.close();
+    }
+  });
 });

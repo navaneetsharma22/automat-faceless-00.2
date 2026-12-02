@@ -1247,3 +1247,69 @@ Source review of `src/platforms/flow/projectVideos.ts` and `src/background/flowD
 - **Typecheck (`tsc --noEmit`)**: **PASS**.
 - **Scoped ESLint** on `src/platforms/flow/projectVideos.ts`, `src/background/flowDownloadDiagnostic.ts`, `tests/unit/flowProjectVideos.test.ts`, and `tests/integration/flowGalleryTraversal.test.ts`: **PASS**.
 - **Production build (`tsc -b` + `node tools/build.mjs`)**: **PASS**, build ID **`automat-faceless-0.1.0-mx5znaad`**, 8 JavaScript bundles validated (existing chunk-size and connector `inlineDynamicImports` advisories).
+
+## Flow detail selected-asset extraction failure attribution — 2 December 2026
+
+### Live evidence and source trace
+
+User-supplied live screenshot evidence shows: `Discovered 21; Processed 1; Imported 0; Already present 0; Unresolved 1; Not processed 20; Pending candidates 20`, `Last completed stage: initial_inventory`, `Stopped at next_candidate_lookup`, affected title `“White serpent gliding in swamp”`, and failure reason `detail_selected_asset_extraction_failed`. The screenshot did not display a dashboard/worker build ID, and no live Chrome extension or Flow detail page was accessible in this environment (`NOT_RUN`).
+
+Source trace confirms this failure path comes from `resolveNativeNavigationCandidate` (`src/background/flowDownloadDiagnostic.ts`) invoking `prepareFlowClipDownloadInPage(projectId, clipId, null, false, true)` (`src/platforms/flow/clipDownload.ts`) after `initial_inventory` discovered 21 native traversal candidates and navigated to the first clip's `/edit/` route. In `prepareFlowClipDownloadInPage`, `selectedAsset()` previously collapsed four distinct conditions into the single code `flow_clip_selected_asset_source_invalid` (mapped to `detail_selected_asset_extraction_failed`):
+1. Missing/empty `currentSrc || src` (including `<img src="">`, whose `img.src` IDL getter resolves relative to `location.href` when `getAttribute("src")` is empty),
+2. Hidden thumbnail `<img>` element,
+3. Non-`https:` URL protocol (`blob:`, `data:`, `http:`) or URL credentials,
+4. HTTPS hostname outside `["storage.googleapis.com", "flow-content.google"]`.
+
+Because live DOM evidence from the active Flow detail page (`White serpent gliding in swamp`) could not be inspected in this session, no host allowlist was widened and no speculative UUID or title/position matching was added.
+
+### Changes made
+
+- **`src/platforms/flow/clipDownload.ts`**: Refined `selectedAsset()` in `identityOnly` mode to distinguish `flow_clip_selected_thumbnail_hidden`, `flow_clip_selected_thumbnail_source_missing`, `flow_clip_selected_thumbnail_source_loading`, `flow_clip_selected_asset_scheme_unsupported`, and `flow_clip_selected_asset_host_unsupported`, while retaining `flow_clip_selected_asset_source_invalid` for malformed URLs or credentials and preserving `"flow_clip_selected_asset_unavailable"` when `identityOnly === false`. Guarded against empty `src=""` resolving `location.href` by checking `currentSrc` and `getAttribute("src")`. Host allowlist (`storage.googleapis.com`, `flow-content.google`) and strict single-UUID pathname validation remain unchanged.
+- **`src/background/flowDownloadDiagnostic.ts`**: Added shared `selectedAssetFailureCode` helper mapping those bounded reasons to `detail_selected_thumbnail_hidden`, `detail_selected_thumbnail_source_missing`, `detail_selected_thumbnail_source_loading`, `detail_selected_asset_scheme_unsupported`, and `detail_selected_asset_host_unsupported` (keeping `detail_selected_asset_extraction_failed` for `flow_clip_selected_asset_source_invalid`), and aligned `resolveProjectVideoCandidate` to retry transient rail/thumbnail readiness within its 40-attempt wait while still rejecting immediate asset-ID mismatches.
+
+### Read-only DevTools probe for the missing live DOM evidence
+
+On the live Flow detail page (`/project/<id>/edit/<clipId>`) showing `White serpent gliding in swamp`, run once in DevTools Console (top frame; performs zero clicks, fetches, or mutations and omits query strings, tokens, full URLs, and raw DOM):
+
+```js
+(() => {
+  const buttons = [...document.querySelectorAll('flow-navigation-rail-thumbnail button[aria-current="true"]')];
+  const images = buttons.flatMap((b) => [...b.querySelectorAll("img")]);
+  console.info("Flow detail rail thumbnail (sanitized)", JSON.stringify({
+    activeRailButtonCount: buttons.length,
+    imageCount: images.length,
+    images: images.map((img) => {
+      const style = getComputedStyle(img);
+      const rect = img.getBoundingClientRect();
+      const raw = (img.currentSrc || (img.getAttribute("src")?.trim() ? img.src : "")).trim();
+      let parsed;
+      try { parsed = raw ? new URL(raw) : null; } catch { parsed = null; }
+      const path = parsed?.pathname ?? "";
+      const uuids = path.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? [];
+      return {
+        connected: img.isConnected,
+        visible: img.isConnected && !img.closest('[hidden],[aria-hidden="true"]') && style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0,
+        complete: img.complete,
+        naturalWidth: img.naturalWidth,
+        naturalHeight: img.naturalHeight,
+        hasCurrentSrc: Boolean(img.currentSrc),
+        hasSrcAttr: Boolean(img.getAttribute("src")?.trim()),
+        hasSrcsetAttr: Boolean(img.getAttribute("srcset")?.trim()),
+        protocol: parsed?.protocol ?? (raw ? "unparseable" : "empty"),
+        hostname: parsed?.hostname ?? "none",
+        pathnameShape: !path ? "empty" : /^\/(?:u\/\d+\/)?asb\//.test(path) ? "asb_path" : uuids.length ? "uuid_path" : "other_path",
+        segmentCount: path.split("/").filter(Boolean).length,
+        distinctUuidCount: new Set(uuids.map((id) => id.toLowerCase())).size,
+      };
+    }),
+  }, null, 2));
+})();
+```
+
+### Offline checks and live gate
+
+- **Focused Vitest**: **10 files / 146 tests PASS**, including real serialized `prepareFlowClipDownloadInPage` DOM fixtures for supported sources, missing/empty/loading/hidden sources, untrusted schemes/hosts, credentials, ambiguous rail/image/UUID counts, two same-title `"White serpent gliding in swamp"` clips (import + reimport with zero menu/quality clicks), Flow download regressions, and Vids Clip Cutter checks.
+- **Typecheck (`tsc --noEmit`)**: **PASS**.
+- **Scoped ESLint**: **PASS**.
+- **Production build (`tsc -b` + `node tools/build.mjs`)**: **PASS**, build ID **`automat-faceless-0.1.0-mx60e37q`** (8 JS bundles validated).
+- **Controlled two-clip live acceptance**: **NOT_RUN** (active browser session / Flow detail DOM / installed worker build unavailable).

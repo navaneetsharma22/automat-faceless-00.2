@@ -376,7 +376,7 @@ async function makeProjectVideoImportManager(options: {
   nativeOpenResult?: "missing" | "malformed";
   nativeStaleDetailResultCount?: number;
   nativeMetadataOutcome?: "throw" | "missing" | "malformed" | "route_mismatch";
-  nativeAssetOutcome?: "throw" | "missing" | "malformed" | "rail_missing" | "rail_ambiguous" | "thumbnail_missing" | "thumbnail_ambiguous" | "asset_id_missing" | "asset_id_ambiguous" | "source_invalid";
+  nativeAssetOutcome?: "throw" | "missing" | "malformed" | "rail_missing" | "rail_ambiguous" | "thumbnail_missing" | "thumbnail_ambiguous" | "thumbnail_hidden" | "thumbnail_source_missing" | "thumbnail_source_loading" | "scheme_unsupported" | "host_unsupported" | "asset_id_missing" | "asset_id_ambiguous" | "source_invalid";
   nativeAssetUnavailableReads?: number;
   nativeConnectionPendingChecks?: number;
   restoreLoadingReads?: number;
@@ -541,6 +541,11 @@ async function makeProjectVideoImportManager(options: {
         rail_ambiguous: "flow_clip_selected_rail_ambiguous",
         thumbnail_missing: "flow_clip_selected_thumbnail_missing",
         thumbnail_ambiguous: "flow_clip_selected_thumbnail_ambiguous",
+        thumbnail_hidden: "flow_clip_selected_thumbnail_hidden",
+        thumbnail_source_missing: "flow_clip_selected_thumbnail_source_missing",
+        thumbnail_source_loading: "flow_clip_selected_thumbnail_source_loading",
+        scheme_unsupported: "flow_clip_selected_asset_scheme_unsupported",
+        host_unsupported: "flow_clip_selected_asset_host_unsupported",
         asset_id_missing: "flow_clip_selected_asset_id_missing",
         asset_id_ambiguous: "flow_clip_selected_asset_id_ambiguous",
         source_invalid: "flow_clip_selected_asset_source_invalid",
@@ -1183,6 +1188,11 @@ describe("Flow Videos Gallery import", () => {
     ["selected rail ambiguous", { nativeAssetOutcome: "rail_ambiguous" }, "detail_selected_rail_ambiguous"],
     ["selected thumbnail absent", { nativeAssetOutcome: "thumbnail_missing" }, "detail_selected_thumbnail_missing"],
     ["selected thumbnail ambiguous", { nativeAssetOutcome: "thumbnail_ambiguous" }, "detail_selected_thumbnail_ambiguous"],
+    ["selected thumbnail hidden", { nativeAssetOutcome: "thumbnail_hidden" }, "detail_selected_thumbnail_hidden"],
+    ["selected thumbnail source missing", { nativeAssetOutcome: "thumbnail_source_missing" }, "detail_selected_thumbnail_source_missing"],
+    ["selected thumbnail source loading", { nativeAssetOutcome: "thumbnail_source_loading" }, "detail_selected_thumbnail_source_loading"],
+    ["asset scheme unsupported", { nativeAssetOutcome: "scheme_unsupported" }, "detail_selected_asset_scheme_unsupported"],
+    ["asset host unsupported", { nativeAssetOutcome: "host_unsupported" }, "detail_selected_asset_host_unsupported"],
     ["asset UUID absent", { nativeAssetOutcome: "asset_id_missing" }, "detail_selected_asset_id_missing"],
     ["asset UUID ambiguous", { nativeAssetOutcome: "asset_id_ambiguous" }, "detail_selected_asset_id_ambiguous"],
     ["asset extraction rejected", { nativeAssetOutcome: "source_invalid" }, "detail_selected_asset_extraction_failed"],
