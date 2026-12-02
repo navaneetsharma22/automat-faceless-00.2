@@ -38,6 +38,9 @@ function createTraversalHarness(options: {
   galleryConnectionNeverReady?: boolean;
   galleryConnectionWrongProject?: boolean;
   missingScrollContainer?: boolean;
+  missingScrollContainerWithCards?: boolean;
+  nonOverflowingTwoClips?: boolean;
+  busyAfterRestoreSnapshots?: number;
   scrollDoesNotMove?: boolean;
   offscreenCardIndex?: number;
   obscureAfterScroll?: boolean;
@@ -62,6 +65,7 @@ function createTraversalHarness(options: {
   const detailIdentityReads: string[] = [];
   let detailRevalidationAttempts = 0;
   let galleryRevalidationAttempts = 0;
+  let remainingBusySnapshotsAfterRestore = 0;
   let pageReader: ((input: Record<string, unknown>) => Promise<unknown>) | undefined;
 
   function makeGalleryDom() {
@@ -77,8 +81,8 @@ function createTraversalHarness(options: {
     Object.defineProperty(page.window, "crypto", { configurable: true, value: webcrypto });
     const project = page.window.document.querySelector("flow-project-page")!;
     Object.defineProperties(project, {
-      clientHeight: { configurable: true, value: 500 },
-      scrollHeight: { configurable: true, value: options.missingScrollContainer ? 500 : 1400 },
+      clientHeight: { configurable: true, value: options.nonOverflowingTwoClips ? 800 : 500 },
+      scrollHeight: { configurable: true, value: options.missingScrollContainer ? 500 : options.nonOverflowingTwoClips ? 800 : 1400 },
     });
     if (options.scrollDoesNotMove)
       Object.defineProperty(project, "scrollTop", {
@@ -95,8 +99,8 @@ function createTraversalHarness(options: {
       forceGalleryRerender = false;
       lastRenderedTop = top;
       const first = top >= 750 ? 2 : top >= 375 ? 1 : 0;
-      const indices = [first];
-      if (first < 2) indices.push(first + 1);
+      const indices = options.nonOverflowingTwoClips ? [0, 1] : [first];
+      if (!options.nonOverflowingTwoClips && first < 2) indices.push(first + 1);
       if (options.duplicateAfterScroll && options.offscreenCardIndex !== undefined &&
         scrolledIntoViewIndices.has(options.offscreenCardIndex))
         indices.push(options.offscreenCardIndex);
@@ -268,12 +272,20 @@ function createTraversalHarness(options: {
                   const pageResult = result as { scroll: Record<string, unknown> };
                   if (options.missingScrollContainer && input.action === "snapshot")
                     result = { ...pageResult, cards: [], scroll: { ...pageResult.scroll, containerFound: false, atBottom: false } };
+                  else if (options.missingScrollContainerWithCards && input.action === "snapshot")
+                    result = { ...pageResult, scroll: { ...pageResult.scroll, containerFound: false, atBottom: false } };
                   else if (options.scrollDoesNotMove && input.action === "scroll")
                     result = { ...pageResult, scroll: { ...pageResult.scroll, moved: false } };
                   else if (options.scrollDoesNotMove && input.action === "snapshot")
                     result = { ...pageResult, cards: [] };
+                  else if (input.action === "snapshot" && remainingBusySnapshotsAfterRestore > 0) {
+                    remainingBusySnapshotsAfterRestore -= 1;
+                    result = { ...pageResult, cards: [], scroll: { ...pageResult.scroll, busy: true } };
+                  }
                 }
                 if (input.action === "restore") {
+                  if (options.busyAfterRestoreSnapshots)
+                    remainingBusySnapshotsAfterRestore = options.busyAfterRestoreSnapshots;
                   (dom.window as unknown as { __invalidateGalleryWindow: () => void }).__invalidateGalleryWindow();
                 }
                 if (input.action === "open") openResults.push(result);
@@ -720,4 +732,75 @@ describe("Flow Gallery traversal production integration", () => {
     expect(pageReads.filter((action) => action === "open")).toHaveLength(0);
     harness.dispose();
   });
+
+  it("imports and reimports two same-title clips in a non-overflowing Gallery and restores on a fresh document", async () => {
+    const harness = createTraversalHarness({ nonOverflowingTwoClips: true, flowOrigin: true });
+    const { manager, repositories, pageReads } = await harness.setup();
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 1000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify({ progress, pageReads })).toMatchObject({
+      status: "completed", discovered: 2, imported: 2, alreadyPresent: 0, unresolved: 0,
+      openAttempts: 2, scanCompleteness: "complete", lastCompletedStage: "final_coverage_validation",
+    });
+    expect(pageReads).toContain("restore");
+    const rows = await repositories.listFlowClipImports();
+    expect(rows.map((row) => row.clipId)).toEqual(clips.slice(0, 2));
+    expect(rows.map((row) => row.detailSelectedAssetId)).toEqual(selectedAssets.slice(0, 2));
+
+    await manager.startProjectVideoImport();
+    progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 1000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+    expect(progress).toMatchObject({
+      status: "completed", discovered: 2, imported: 0, alreadyPresent: 2, unresolved: 0,
+      scanCompleteness: "complete",
+    });
+    expect(await repositories.listFlowClipImports()).toHaveLength(2);
+    harness.dispose();
+  }, 15_000);
+
+  it("waits for busy restored Gallery snapshots instead of failing reacquisition or final coverage", async () => {
+    const harness = createTraversalHarness({ nonOverflowingTwoClips: true, busyAfterRestoreSnapshots: 2, flowOrigin: true });
+    const { manager, repositories } = await harness.setup();
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 1000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "completed", discovered: 2, imported: 2, alreadyPresent: 0, unresolved: 0,
+      scanCompleteness: "complete", lastCompletedStage: "final_coverage_validation",
+    });
+    expect(await repositories.listFlowClipImports()).toHaveLength(2);
+    harness.dispose();
+  }, 15_000);
+
+  it("stops at initial_inventory without opening discovered cards when scroll container is missing", async () => {
+    const harness = createTraversalHarness({ missingScrollContainerWithCards: true, flowOrigin: true });
+    const { manager, pageReads, repositories } = await harness.setup();
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 1000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress).toMatchObject({
+      status: "incomplete", discovered: 2, imported: 0, alreadyPresent: 0, unresolved: 0,
+      reason: "coverage_unproven", stopStage: "initial_inventory", stopReason: "scroll_container_missing",
+      pendingCandidates: 2,
+    });
+    expect(pageReads).not.toContain("open");
+    expect(await repositories.listFlowClipImports()).toHaveLength(0);
+    harness.dispose();
+  }, 15_000);
 });

@@ -696,6 +696,10 @@ export async function inspectFlowProjectVideosInPage(input: {
   const observedScrollAncestor = project.closest<HTMLElement>(
     ".cdk-virtual-scrollable.page-container",
   );
+  const isScrollStyle = (element: Element) => {
+    const style = getComputedStyle(element);
+    return ["auto", "scroll", "overlay"].includes(style.overflowY);
+  };
   const scrollables = [
     document.scrollingElement,
     observedScrollAncestor,
@@ -708,18 +712,28 @@ export async function inspectFlowProjectVideosInPage(input: {
         element !== observedScrollAncestor)
     )
       return false;
-    const style = getComputedStyle(element);
-    return (
-      element.scrollHeight > element.clientHeight + 2 &&
-      ["auto", "scroll", "overlay"].includes(style.overflowY)
-    );
+    return element.scrollHeight > element.clientHeight + 2 && isScrollStyle(element);
   });
+  const nonOverflowingScrollTarget = () => {
+    if (
+      observedScrollAncestor &&
+      visible(observedScrollAncestor) &&
+      observedScrollAncestor.clientHeight > 0 &&
+      isScrollStyle(observedScrollAncestor)
+    )
+      return observedScrollAncestor;
+    if (!project.querySelector("flow-gallery,flow-grid-tile-container,flow-video-tile"))
+      return undefined;
+    return [project, ...project.querySelectorAll<HTMLElement>("*")].find(
+      (element) => visible(element) && element.clientHeight > 0 && isScrollStyle(element),
+    );
+  };
   const scrollTarget = observedScrollAncestor &&
     scrollables.includes(observedScrollAncestor)
       ? observedScrollAncestor
       : scrollables.sort(
           (left, right) => right.scrollHeight - left.scrollHeight,
-        )[0];
+        )[0] ?? nonOverflowingScrollTarget();
   const topBefore = scrollTarget?.scrollTop ?? 0;
   const maxBefore = scrollTarget
     ? Math.max(0, scrollTarget.scrollHeight - scrollTarget.clientHeight)
@@ -742,13 +756,26 @@ export async function inspectFlowProjectVideosInPage(input: {
     scrollTarget.scrollTop = Math.min(maxBefore, Math.floor(input.scrollTop!));
     moved = scrollTarget.scrollTop !== topBefore;
   }
-  const top = scrollTarget?.scrollTop ?? 0;
-  const max = scrollTarget
+  const rawTop = scrollTarget?.scrollTop ?? 0;
+  const rawMax = scrollTarget
     ? Math.max(0, scrollTarget.scrollHeight - scrollTarget.clientHeight)
     : 0;
-  const busy = Boolean(
-    project.querySelector('[aria-busy="true"], [role="progressbar"]'),
+  const top = Math.max(0, Math.round(rawTop));
+  const max = Math.max(0, Math.round(rawMax));
+  const atBottom = Boolean(
+    scrollTarget && (rawMax <= 2 || rawTop + 1 >= rawMax || top >= max),
   );
+  const busy = [
+    ...project.querySelectorAll('[aria-busy="true"], [role="progressbar"]'),
+  ].some(visible);
+  const scrollState = {
+    containerFound: Boolean(scrollTarget),
+    top,
+    max,
+    moved,
+    atBottom,
+    busy,
+  };
   if (input.action === "open") {
     const nativeNavigation = Boolean(input.nativeCardToken);
     if (
@@ -783,7 +810,7 @@ export async function inspectFlowProjectVideosInPage(input: {
         projectId: input.projectId,
         cards: snapshots.slice(0, 200),
         cardsCapped: snapshots.length > 200,
-        scroll: { containerFound: Boolean(scrollTarget), top, max, moved, atBottom: Boolean(scrollTarget && top >= max), busy },
+        scroll: scrollState,
         card,
       };
     const bindingsForOpen = nativeBindings;
@@ -902,7 +929,7 @@ export async function inspectFlowProjectVideosInPage(input: {
         projectId: input.projectId,
         cards: snapshots.slice(0, 200),
         cardsCapped: snapshots.length > 200,
-        scroll: { containerFound: Boolean(scrollTarget), top, max, moved, atBottom: Boolean(scrollTarget && top >= max), busy },
+        scroll: scrollState,
         card,
       };
     }
@@ -940,7 +967,7 @@ export async function inspectFlowProjectVideosInPage(input: {
       projectId: input.projectId,
       cards: snapshots.slice(0, 200),
       cardsCapped: snapshots.length > 200,
-      scroll: { containerFound: Boolean(scrollTarget), top, max, moved, atBottom: Boolean(scrollTarget && top >= max), busy },
+      scroll: scrollState,
       card,
     };
   }
@@ -949,13 +976,6 @@ export async function inspectFlowProjectVideosInPage(input: {
     projectId: input.projectId,
     cards: snapshots.slice(0, 200),
     cardsCapped: snapshots.length > 200,
-    scroll: {
-      containerFound: Boolean(scrollTarget),
-      top,
-      max,
-      moved,
-      atBottom: Boolean(scrollTarget && top >= max),
-      busy,
-    },
+    scroll: scrollState,
   };
 }

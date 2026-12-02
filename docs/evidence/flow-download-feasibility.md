@@ -1,4 +1,4 @@
-﻿# P11.1 Google Flow download feasibility diagnostic
+# P11.1 Google Flow download feasibility diagnostic
 
 ## Scope and evidence provenance
 
@@ -1222,3 +1222,28 @@ The current run could not be read through the requested `flow.projectVideos.impo
 The dashboard’s only visible message (“Gallery coverage could not be established”) aligns with the source’s broad `coverage_unproven` reason, but does not identify which stage stopped. Added run-level `lastCompletedStage`, `stopStage`, `stopReason`, and `pendingCandidates` to the existing progress summary and display them in Downloads, including for incomplete runs with zero unresolved rows. The stage set covers initial inventory, Gallery restoration, next-candidate lookup, and final coverage validation. Inventory reasons distinguish `scroll_container_missing` from `scroll_did_not_move`. Existing scan decisions and stop behavior are unchanged.
 
 Focused Gallery integration suite: **19/19 PASS**, including missing-scroll-container, scroll-not-moving, final inventory mismatch, and incomplete zero-unresolved summaries. Typecheck, focused ESLint, and `git diff --check` PASS. No new build was made, leaving the user-reported local `dist` artifact untouched; the new diagnostics are source-only and are not present in that build. No runtime read, browser reload, scan, or live Flow action was performed.
+
+
+## Flow Gallery video import stabilization — 2 December 2026
+
+Source review of `src/platforms/flow/projectVideos.ts` and `src/background/flowDownloadDiagnostic.ts` identified concrete import and restoration failure paths:
+
+1. **Non-overflowing Gallery containers (`src/platforms/flow/projectVideos.ts`)**: `scrollables` previously required `scrollHeight > clientHeight + 2`. When a verified project's Videos Gallery fit within one viewport without vertical overflow (e.g., two clips), `scrollTarget` resolved to `undefined`, causing `initial_inventory` and `final_coverage_validation` to stop with `scroll_container_missing` (`coverage_unproven` / “Gallery coverage could not be established.”) and causing `restore` (`scrollTop = 0`) to block with `gallery_unavailable`. Added a bounded fallback for visible, non-zero-height configured scroll containers (`observedScrollAncestor` `.cdk-virtual-scrollable.page-container`, or gallery-containing scrollable elements) when no element overflows, reporting `containerFound: true`, `top: 0`, `max: 0`, and `atBottom: true`.
+2. **Fractional scroll metrics and hidden busy indicators (`src/platforms/flow/projectVideos.ts`)**: `scroll.top` and `scroll.max` are rounded to non-negative integers to prevent fractional DPI `scrollTop` values from failing `FlowProjectVideosPageResultSchema`'s `.int()` check, with a 1px subpixel `atBottom` tolerance (`rawTop + 1 >= rawMax`). Busy detection now checks `visible(...)` on `[aria-busy="true"], [role="progressbar"]` so hidden progressbar nodes do not trigger false busy waits or `scroll_busy`.
+3. **Busy/restoration/reacquisition resilience and early inventory stops (`src/background/flowDownloadDiagnostic.ts`)**:
+   - `restoreProjectVideosGallery` now waits for `snapshot.scroll.busy` to clear and for cards to render (`snapshot.cards.length > 0` when `discoveredKeys.size > 0`) inside the existing 30s loop without re-invoking `restore` on each busy poll, and retries transient `document_changed` / `gallery_unavailable` errors on the same project before deadline.
+   - `resolveNativeNavigationCandidate` waits 150ms after a moving `restore` and retries `snapshot` while `scan.scroll.busy` is true within the existing step cap.
+   - `verifyFinalGalleryInventory` waits and retries `snapshot` while `page.scroll.busy` is true within the existing step cap instead of failing immediately on the first busy read.
+   - `resolveProjectVideoCandidate` retries transient `connection_lost` / `target_not_currently_verified` during detail verification inside its 40-attempt loop.
+   - `runProjectVideoImport` skips candidate opening when `initial_inventory` stops on a scroll failure (`scroll_container_missing`, `scroll_unavailable`, or `scroll_did_not_move`) so `stopStage`, `stopReason`, and `pendingCandidates` remain accurate.
+
+### Verification
+
+- **Live browser / extension check**: **NOT_RUN**. The user's active Chrome extension worker and live Flow project tab were unavailable in this session; prior `dist/` on disk held build ID `automat-faceless-0.1.0-mx5yuy2l`. No generation, upscale, download, reload, or provider mutation occurred.
+- **Focused offline Vitest (source + serialized-function JSDOM fixtures)**:
+  - `tests/unit/flowProjectVideos.test.ts` (**29/29 PASS**), `tests/integration/flowGalleryTraversal.test.ts` (**22/22 PASS**), `tests/integration/flowClipImport.test.ts` (**46/46 PASS**), `tests/unit/providerDownloads.test.tsx` (**1/1 PASS**) — **4 files / 98 tests PASS**.
+  - Regression coverage for Flow clip downloads: `tests/integration/flowClipDownload.test.ts` (**7/7 PASS**), `tests/integration/flowClipDownloadProof.test.ts` (**2/2 PASS**) — **2 files / 9 tests PASS**.
+  - Protected Vids Clip Cutter check: `tests/unit/vidsClipCutterProgress.test.tsx` (**11/11 PASS**), `tests/unit/vidsClipCutterPlanner.test.ts` (**8/8 PASS**) — **2 files / 19 tests PASS**.
+- **Typecheck (`tsc --noEmit`)**: **PASS**.
+- **Scoped ESLint** on `src/platforms/flow/projectVideos.ts`, `src/background/flowDownloadDiagnostic.ts`, `tests/unit/flowProjectVideos.test.ts`, and `tests/integration/flowGalleryTraversal.test.ts`: **PASS**.
+- **Production build (`tsc -b` + `node tools/build.mjs`)**: **PASS**, build ID **`automat-faceless-0.1.0-mx5znaad`**, 8 JavaScript bundles validated (existing chunk-size and connector `inlineDynamicImports` advisories).

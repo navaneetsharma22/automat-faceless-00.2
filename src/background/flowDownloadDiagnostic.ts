@@ -1034,7 +1034,13 @@ export function createFlowDownloadDiagnosticManager(
     for (let step = 0; step <= FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS; step += 1) {
       if (job.cancelRequested) return "cancelled";
       if (page.projectId !== job.progress.projectId) return "project_mismatch";
-      if (page.scroll.busy) return "scroll_busy";
+      if (page.scroll.busy) {
+        if (step === FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS) return "scroll_busy";
+        await sleepForImport(200);
+        page = await importPageResult(job, target.binding, "snapshot");
+        if (page.status !== "ready") return page.reason ?? "final_gallery_snapshot_unavailable";
+        continue;
+      }
       if (page.cardsCapped) return "bound_reached";
       if (!page.scroll.containerFound) return "scroll_container_missing";
       for (const key of galleryInventoryKeys(page.cards)) {
@@ -1175,16 +1181,34 @@ export function createFlowDownloadDiagnosticManager(
           await sleepForImport(150);
           continue;
         }
-        const snapshot = await importPageResult(job, target.binding, "snapshot");
-        if (snapshot.status === "ready" && snapshot.projectId === projectId) {
+        let snapshot = await importPageResult(job, target.binding, "snapshot");
+        while (
+          !job.cancelRequested &&
+          Date.now() < deadline &&
+          snapshot.status === "ready" &&
+          snapshot.projectId === projectId &&
+          (snapshot.scroll.busy ||
+            (job.discoveredKeys.size > 0 && snapshot.cards.length === 0))
+        ) {
+          await sleepForImport(150);
+          snapshot = await importPageResult(job, target.binding, "snapshot");
+        }
+        if (job.cancelRequested) return "cancelled";
+        if (
+          snapshot.status === "ready" &&
+          snapshot.projectId === projectId &&
+          !snapshot.scroll.busy &&
+          (job.discoveredKeys.size === 0 || snapshot.cards.length > 0)
+        ) {
           job.progress = { ...job.progress, lastCompletedStage: "gallery_restoration" };
           return undefined;
         }
       } catch (error) {
         const code = error instanceof Error ? error.message : "";
-        if (code.includes("navigation_changed") || code.includes("document_changed"))
+        if (code.includes("navigation_changed"))
           return "navigation_changed";
-        return "gallery_restore_failed";
+        if (!code.includes("document_changed") && !code.includes("gallery_unavailable"))
+          return "gallery_restore_failed";
       }
       await sleepForImport(150);
     }
@@ -1241,6 +1265,10 @@ export function createFlowDownloadDiagnosticManager(
           throw new Error("flow_project_video_import_identity_ambiguous");
         opened = await importPageResult(job, target.binding, "open", card.assetId);
         break;
+      }
+      if (page.scroll.busy && step < FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS) {
+        await sleepForImport(200);
+        continue;
       }
       if (page.scroll.atBottom || !page.scroll.containerFound || step === FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS)
         break;
@@ -1301,7 +1329,20 @@ export function createFlowDownloadDiagnosticManager(
           ? flowClipDetailIdentityFromUrl(tab.url)
           : undefined;
         if (identity?.projectId === projectId) {
-          const detailTarget = await verifyImportTarget(job, true);
+          let detailTarget: Awaited<ReturnType<typeof verifyImportTarget>>;
+          try {
+            detailTarget = await verifyImportTarget(job, true);
+          } catch (error) {
+            const code = error instanceof Error ? error.message : "";
+            if (
+              code.includes("connection_lost") ||
+              code.includes("target_not_currently_verified")
+            ) {
+              await sleepForImport(150);
+              continue;
+            }
+            throw error;
+          }
           const [metadataResult, assetResult] = await Promise.all([
             dependencies.scripting.executeScript({
               target: {
@@ -1333,30 +1374,43 @@ export function createFlowDownloadDiagnosticManager(
           const assetIdentity = FlowClipAssetIdentitySchema.safeParse(
             assetResult[0]?.result,
           );
+          if (!metadata.success) {
+            resolutionFailure = metadataResult[0]?.result === undefined
+              ? "flow_project_video_import_detail_route_parse_failed"
+              : "flow_project_video_import_detail_metadata_schema_invalid";
+            await sleepForImport(150);
+            continue;
+          }
           if (
-            !metadata.success ||
-            !assetIdentity.success ||
             metadata.data.projectId !== projectId ||
-            metadata.data.clipId.toLowerCase() !== identity.clipId ||
-            assetIdentity.data.assetId !== card.assetId
+            metadata.data.clipId.toLowerCase() !== identity.clipId
           ) {
             resolutionFailure = "flow_project_video_import_identity_mismatch";
-          } else {
-            resolved = {
-              projectId,
-              clipId: identity.clipId,
-              detailUrl: identity.detailUrl,
-              title: metadata.data.title || card.title,
-              thumbnail: card.thumbnail.available
-                ? card.thumbnail
-                : metadata.data.thumbnail,
-              galleryImportMethod: "source_asset",
-              galleryAssetId: card.assetId,
-              galleryIdentityEvidence: "detail_selected_asset_match",
-              detailSelectedAssetId: assetIdentity.data.assetId,
-            };
-            detailReadCompleted = true;
+            break;
           }
+          if (!assetIdentity.success) {
+            resolutionFailure = selectedAssetFailureCode(assetResult[0]?.result);
+            await sleepForImport(150);
+            continue;
+          }
+          if (assetIdentity.data.assetId !== card.assetId) {
+            resolutionFailure = "flow_project_video_import_identity_mismatch";
+            break;
+          }
+          resolved = {
+            projectId,
+            clipId: identity.clipId,
+            detailUrl: identity.detailUrl,
+            title: metadata.data.title || card.title,
+            thumbnail: card.thumbnail.available
+              ? card.thumbnail
+              : metadata.data.thumbnail,
+            galleryImportMethod: "source_asset",
+            galleryAssetId: card.assetId,
+            galleryIdentityEvidence: "detail_selected_asset_match",
+            detailSelectedAssetId: assetIdentity.data.assetId,
+          };
+          detailReadCompleted = true;
           break;
         }
         await sleepForImport(150);
@@ -1376,6 +1430,50 @@ export function createFlowDownloadDiagnosticManager(
       clip: resolved,
       ...(restorationFailure ? { restorationWarning: restorationFailure } : {}),
     };
+  };
+
+  const selectedAssetFailureCode = (assetResultValue: unknown) => {
+    if (assetResultValue === undefined)
+      return "flow_project_video_import_detail_selected_asset_result_missing";
+    const assetReason =
+      assetResultValue &&
+      typeof assetResultValue === "object" &&
+      "reason" in assetResultValue &&
+      typeof assetResultValue.reason === "string"
+        ? assetResultValue.reason
+        : "";
+    const mapped: Record<string, string> = {
+      flow_clip_detail_route_mismatch:
+        "flow_project_video_import_detail_route_identity_mismatch",
+      flow_clip_selected_rail_missing:
+        "flow_project_video_import_detail_selected_rail_missing",
+      flow_clip_selected_rail_ambiguous:
+        "flow_project_video_import_detail_selected_rail_ambiguous",
+      flow_clip_selected_thumbnail_missing:
+        "flow_project_video_import_detail_selected_thumbnail_missing",
+      flow_clip_selected_thumbnail_ambiguous:
+        "flow_project_video_import_detail_selected_thumbnail_ambiguous",
+      flow_clip_selected_thumbnail_hidden:
+        "flow_project_video_import_detail_selected_thumbnail_hidden",
+      flow_clip_selected_thumbnail_source_missing:
+        "flow_project_video_import_detail_selected_thumbnail_source_missing",
+      flow_clip_selected_thumbnail_source_loading:
+        "flow_project_video_import_detail_selected_thumbnail_source_loading",
+      flow_clip_selected_asset_scheme_unsupported:
+        "flow_project_video_import_detail_selected_asset_scheme_unsupported",
+      flow_clip_selected_asset_host_unsupported:
+        "flow_project_video_import_detail_selected_asset_host_unsupported",
+      flow_clip_selected_asset_id_missing:
+        "flow_project_video_import_detail_selected_asset_id_missing",
+      flow_clip_selected_asset_id_ambiguous:
+        "flow_project_video_import_detail_selected_asset_id_ambiguous",
+      flow_clip_selected_asset_source_invalid:
+        "flow_project_video_import_detail_selected_asset_extraction_failed",
+    };
+    return (
+      mapped[assetReason] ??
+      "flow_project_video_import_detail_selected_asset_schema_invalid"
+    );
   };
 
   const resolveNativeNavigationCandidate = async (
@@ -1424,6 +1522,8 @@ export function createFlowDownloadDiagnosticManager(
         );
         if (restoredPosition.status !== "ready" || restoredPosition.projectId !== projectId)
           throw new Error("flow_project_video_import_gallery_unavailable");
+        if (restoredPosition.scroll.moved)
+          await sleepForImport(150);
         // Re-scan after restoration. The transient fingerprint is only a
         // traversal cursor, never persisted identity.
         let scan = await importPageResult(job, galleryTarget.binding, "snapshot");
@@ -1436,6 +1536,13 @@ export function createFlowDownloadDiagnosticManager(
           if (matches.length === 1) {
             match = matches[0];
             break;
+          }
+          if (scan.scroll.busy && step < FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS) {
+            await sleepForImport(200);
+            scan = await importPageResult(job, galleryTarget.binding, "snapshot");
+            if (scan.status !== "ready" || scan.projectId !== projectId)
+              throw new Error("flow_project_video_import_gallery_unavailable");
+            continue;
           }
           if (scan.scroll.atBottom || !scan.scroll.containerFound || step === FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS)
             break;
@@ -1758,32 +1865,7 @@ export function createFlowDownloadDiagnosticManager(
           detailDocumentRead = false;
           stableIdentityReads = 0;
           previousStableRead = "";
-          const assetResultValue = assetResult[0]?.result;
-          const assetReason =
-            assetResultValue && typeof assetResultValue === "object" &&
-              "reason" in assetResultValue && typeof assetResultValue.reason === "string"
-              ? assetResultValue.reason
-              : "";
-          const assetFailure = assetReason === "flow_clip_detail_route_mismatch"
-            ? "flow_project_video_import_detail_route_identity_mismatch"
-            : assetReason === "flow_clip_selected_rail_missing"
-            ? "flow_project_video_import_detail_selected_rail_missing"
-            : assetReason === "flow_clip_selected_rail_ambiguous"
-              ? "flow_project_video_import_detail_selected_rail_ambiguous"
-              : assetReason === "flow_clip_selected_thumbnail_missing"
-                ? "flow_project_video_import_detail_selected_thumbnail_missing"
-                : assetReason === "flow_clip_selected_thumbnail_ambiguous"
-                  ? "flow_project_video_import_detail_selected_thumbnail_ambiguous"
-                  : assetReason === "flow_clip_selected_asset_id_missing"
-                    ? "flow_project_video_import_detail_selected_asset_id_missing"
-                    : assetReason === "flow_clip_selected_asset_id_ambiguous"
-                      ? "flow_project_video_import_detail_selected_asset_id_ambiguous"
-                      : assetReason === "flow_clip_selected_asset_source_invalid"
-                        ? "flow_project_video_import_detail_selected_asset_extraction_failed"
-                        : assetResult[0]?.result === undefined
-                          ? "flow_project_video_import_detail_selected_asset_result_missing"
-                          : "flow_project_video_import_detail_selected_asset_schema_invalid";
-          detailReadFailure = assetFailure;
+          detailReadFailure = selectedAssetFailureCode(assetResult[0]?.result);
           await sleepForImport(150);
           continue;
         }
@@ -1937,6 +2019,11 @@ export function createFlowDownloadDiagnosticManager(
       ["detail_selected_rail_ambiguous", "detail_selected_rail_ambiguous"],
       ["detail_selected_thumbnail_missing", "detail_selected_thumbnail_missing"],
       ["detail_selected_thumbnail_ambiguous", "detail_selected_thumbnail_ambiguous"],
+      ["detail_selected_thumbnail_hidden", "detail_selected_thumbnail_hidden"],
+      ["detail_selected_thumbnail_source_missing", "detail_selected_thumbnail_source_missing"],
+      ["detail_selected_thumbnail_source_loading", "detail_selected_thumbnail_source_loading"],
+      ["detail_selected_asset_scheme_unsupported", "detail_selected_asset_scheme_unsupported"],
+      ["detail_selected_asset_host_unsupported", "detail_selected_asset_host_unsupported"],
       ["detail_selected_asset_result_missing", "detail_selected_asset_result_missing"],
       ["detail_selected_asset_id_missing", "detail_selected_asset_id_missing"],
       ["detail_selected_asset_id_ambiguous", "detail_selected_asset_id_ambiguous"],
@@ -1998,6 +2085,8 @@ export function createFlowDownloadDiagnosticManager(
         throw new Error(`flow_project_video_import_${started.reason ?? "gallery_unavailable"}`);
       let previousBoundary = "";
       let stableBoundaryReads = 0;
+      let initialInventoryScrollStopped = false;
+      let lastInitialInventoryBusy = false;
       for (let step = 0; step <= FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS; step += 1) {
         if (job.cancelRequested) throw new Error("flow_project_video_import_cancelled");
         target = await verifyImportTarget(job);
@@ -2034,12 +2123,14 @@ export function createFlowDownloadDiagnosticManager(
           stopReason = "bound_reached";
           break;
         }
+        lastInitialInventoryBusy = page.scroll.busy;
         if (page.scroll.busy) {
           stableBoundaryReads = 0;
           await sleepForImport(200);
           continue;
         }
         if (!page.scroll.containerFound) {
+          initialInventoryScrollStopped = true;
           stopAtStage("initial_inventory", "scroll_container_missing");
           stopReason = "coverage_unproven";
           break;
@@ -2065,11 +2156,13 @@ export function createFlowDownloadDiagnosticManager(
         }
         const scrolled = await importPageResult(job, target.binding, "scroll");
         if (scrolled.status !== "ready") {
+          initialInventoryScrollStopped = true;
           stopAtStage("initial_inventory", "scroll_unavailable");
           stopReason = "coverage_unproven";
           break;
         }
         if (!scrolled.scroll.moved) {
+          initialInventoryScrollStopped = true;
           stopAtStage("initial_inventory", "scroll_did_not_move");
           stopReason = "coverage_unproven";
           break;
@@ -2077,7 +2170,19 @@ export function createFlowDownloadDiagnosticManager(
         await sleepForImport(200);
       }
 
-      const candidates = [...job.candidates.values()];
+      if (!job.oneCardCheck && !scanComplete && !job.progress.stopStage) {
+        stopAtStage(
+          "initial_inventory",
+          lastInitialInventoryBusy ? "scroll_busy" : "scroll_bound_reached",
+        );
+        stopReason = lastInitialInventoryBusy ? "coverage_unproven" : "bound_reached";
+      }
+
+      const skipCandidateProcessing =
+        initialInventoryScrollStopped ||
+        stopReason === "ambiguous_identity" ||
+        stopReason === "identity_deduplication_unavailable";
+      const candidates = skipCandidateProcessing ? [] : [...job.candidates.values()];
       activeStage = "next_candidate_lookup";
       for (const card of candidates) {
         if (job.cancelRequested) throw new Error("flow_project_video_import_cancelled");
@@ -2089,31 +2194,18 @@ export function createFlowDownloadDiagnosticManager(
           if (error instanceof Error && error.message.includes("identity_ambiguous"))
             throw error;
           const code = error instanceof Error ? error.message : "";
+          const mapped = nativeCandidateFailureReason(code);
           const reason = code.includes("identity_mismatch")
             ? "detail_asset_identity_mismatch"
             : code.includes("navigation_changed")
               ? "navigation_changed"
-              : code.includes("card_open_unavailable")
-                ? "card_open_not_confirmed"
-                : code.includes("native_open_not_attempted")
-                  ? "native_open_not_attempted"
-                  : code.includes("native_open_outcome_unknown")
-                    ? "native_open_outcome_unknown"
-                : code.includes("detail_route_not_observed")
-                  ? "detail_route_not_observed_by_deadline"
-                  : code.includes("detail_route_rejected")
-                    ? "detail_route_rejected"
-                  : code.includes("connection_lost") || code.includes("target_not_currently_verified")
-                    ? "detail_connection_unavailable"
-                    : code.includes("detail_connection_route_mismatch")
-                      ? "detail_connection_route_mismatch"
-                    : code.includes("document_changed")
-                      ? "detail_document_changed"
-                      : code.includes("selected_asset")
-                        ? "detail_selected_asset_missing"
-                        : code.includes("detail_page")
-                          ? "detail_page_not_ready"
-                          : "detail_stage_unclassified";
+              : code.includes("document_changed")
+                ? "detail_document_changed"
+                : mapped !== "detail_stage_unclassified"
+                  ? mapped
+                  : code.includes("selected_asset")
+                    ? "detail_selected_asset_missing"
+                    : "detail_stage_unclassified";
           addProjectVideoUnresolved(job, card, reason);
           completeStage("next_candidate_lookup");
           if (reason === "navigation_changed") throw error;
@@ -2144,9 +2236,8 @@ export function createFlowDownloadDiagnosticManager(
       // resolver performs a fresh Gallery discovery and produces a new owner
       // binding immediately before its click.
       while (
-        job.nativeCandidates.size > 0 &&
-        stopReason !== "ambiguous_identity" &&
-        stopReason !== "identity_deduplication_unavailable"
+        !skipCandidateProcessing &&
+        job.nativeCandidates.size > 0
       ) {
         const [candidateKey, candidate] = job.nativeCandidates.entries().next().value!;
         if (job.cancelRequested)

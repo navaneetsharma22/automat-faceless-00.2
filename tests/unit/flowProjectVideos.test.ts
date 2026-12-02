@@ -1,7 +1,7 @@
 import { JSDOM } from "jsdom";
 import { webcrypto } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { inspectFlowProjectVideosInPage } from "../../src/platforms/flow/projectVideos";
+import { FlowProjectVideosPageResultSchema, inspectFlowProjectVideosInPage } from "../../src/platforms/flow/projectVideos";
 
 const projectId = "project-test";
 const firstAsset = "11111111-2222-4333-8444-555555555555";
@@ -584,5 +584,101 @@ describe("Flow project Videos gallery adapter", () => {
       scroll: { containerFound: boolean; moved: boolean; top: number; max: number };
     };
     expect(result.scroll).toMatchObject({ containerFound: true, moved: true, top: 300, max: 800 });
+  });
+
+  it("treats a non-overflowing visible observed scroll container as ready at bottom and restorable", async () => {
+    const dom = installGallery(`<flow-gallery>
+      <flow-grid-tile-container role="group" aria-label="Same title">
+        <flow-video-tile><video src="https://flow.google.com/media/clip-one"></video></flow-video-tile>
+      </flow-grid-tile-container>
+      <flow-grid-tile-container role="group" aria-label="Same title">
+        <flow-video-tile><video src="https://flow.google.com/media/clip-two"></video></flow-video-tile>
+      </flow-grid-tile-container>
+    </flow-gallery>`);
+    const project = dom.window.document.querySelector("flow-project-page")!;
+    const scroller = dom.window.document.createElement("div");
+    scroller.className = "cdk-virtual-scrollable page-container";
+    scroller.style.overflowY = "auto";
+    project.before(scroller);
+    scroller.append(project);
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 800 });
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 800 });
+
+    const snap = FlowProjectVideosPageResultSchema.parse(
+      await inspectFlowProjectVideosInPage({ projectId, action: "snapshot" }),
+    );
+    expect(snap.status).toBe("ready");
+    expect(snap.cards).toHaveLength(2);
+    expect(snap.scroll).toMatchObject({ containerFound: true, top: 0, max: 0, moved: false, atBottom: true, busy: false });
+
+    const restored = FlowProjectVideosPageResultSchema.parse(
+      await inspectFlowProjectVideosInPage({ projectId, action: "restore", scrollTop: 0 }),
+    );
+    expect(restored.status).toBe("ready");
+    expect(restored.scroll).toMatchObject({ containerFound: true, top: 0, max: 0, atBottom: true });
+  });
+
+  it("rounds fractional scroll metrics to schema-safe integers and applies subpixel bottom tolerance", async () => {
+    const dom = installGallery(`<flow-gallery>
+      <flow-grid-tile-container role="group" aria-label="Clip">
+        <flow-video-tile><video src="https://flow.google.com/media/clip-dpi"></video></flow-video-tile>
+      </flow-grid-tile-container>
+    </flow-gallery>`);
+    const project = dom.window.document.querySelector("flow-project-page")!;
+    const scroller = dom.window.document.createElement("div");
+    scroller.className = "cdk-virtual-scrollable page-container";
+    scroller.style.overflowY = "auto";
+    project.before(scroller);
+    scroller.append(project);
+    let currentTop = 120.4;
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, value: 500 },
+      scrollHeight: { configurable: true, value: 900 },
+      scrollTop: {
+        configurable: true,
+        get: () => currentTop,
+        set: (value: number) => { currentTop = value; },
+      },
+    });
+
+    const mid = FlowProjectVideosPageResultSchema.parse(
+      await inspectFlowProjectVideosInPage({ projectId, action: "snapshot" }),
+    );
+    expect(mid.scroll).toMatchObject({ containerFound: true, top: 120, max: 400, atBottom: false });
+
+    currentTop = 399.6;
+    const end = FlowProjectVideosPageResultSchema.parse(
+      await inspectFlowProjectVideosInPage({ projectId, action: "snapshot" }),
+    );
+    expect(end.scroll).toMatchObject({ containerFound: true, top: 400, max: 400, atBottom: true });
+  });
+
+  it("ignores hidden progressbars when checking busy state", async () => {
+    const dom = installGallery(`<flow-gallery>
+      <div role="progressbar" style="display:none"></div>
+      <flow-grid-tile-container role="group" aria-label="Clip">
+        <flow-video-tile><video src="https://flow.google.com/media/clip-visible"></video></flow-video-tile>
+      </flow-grid-tile-container>
+    </flow-gallery>`);
+    const project = dom.window.document.querySelector("flow-project-page")!;
+    const scroller = dom.window.document.createElement("div");
+    scroller.className = "cdk-virtual-scrollable page-container";
+    scroller.style.overflowY = "auto";
+    project.before(scroller);
+    scroller.append(project);
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 800 });
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 800 });
+
+    const hiddenBusy = FlowProjectVideosPageResultSchema.parse(
+      await inspectFlowProjectVideosInPage({ projectId, action: "snapshot" }),
+    );
+    expect(hiddenBusy.scroll.busy).toBe(false);
+
+    const bar = dom.window.document.querySelector('[role="progressbar"]') as HTMLElement;
+    bar.style.display = "block";
+    const visibleBusy = FlowProjectVideosPageResultSchema.parse(
+      await inspectFlowProjectVideosInPage({ projectId, action: "snapshot" }),
+    );
+    expect(visibleBusy.scroll.busy).toBe(true);
   });
 });

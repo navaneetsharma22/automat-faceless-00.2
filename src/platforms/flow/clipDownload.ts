@@ -66,20 +66,43 @@ export async function prepareFlowClipDownloadInPage(
       return { reason: "flow_clip_selected_thumbnail_missing" as const };
     if (images.length !== 1)
       return { reason: "flow_clip_selected_thumbnail_ambiguous" as const };
+    const image = images[0]!;
+    const imageStyle = getComputedStyle(image);
+    if (
+      !image.isConnected ||
+      image.closest('[hidden],[aria-hidden="true"]') ||
+      imageStyle.display === "none" ||
+      imageStyle.visibility === "hidden" ||
+      imageStyle.visibility === "collapse"
+    )
+      return { reason: "flow_clip_selected_thumbnail_hidden" as const };
+    const rawCurrentSrc = image.currentSrc?.trim() ?? "";
+    const rawAttrSrc = image.getAttribute("src")?.trim() ?? "";
+    const rawAttrSrcset = image.getAttribute("srcset")?.trim() ?? "";
+    const rawSource = rawCurrentSrc || (rawAttrSrc ? image.src : "");
+    if (!rawSource)
+      return {
+        reason:
+          rawAttrSrcset || image.complete === false
+            ? ("flow_clip_selected_thumbnail_source_loading" as const)
+            : ("flow_clip_selected_thumbnail_source_missing" as const),
+      };
     try {
-      const imageUrl = new URL(images[0]!.currentSrc || images[0]!.src);
-      if (
-        imageUrl.protocol !== "https:" ||
-        imageUrl.username ||
-        imageUrl.password
-      )
+      const imageUrl = new URL(rawSource);
+      if (imageUrl.username || imageUrl.password)
         return { reason: "flow_clip_selected_asset_source_invalid" as const };
+      if (imageUrl.protocol !== "https:")
+        return {
+          reason: "flow_clip_selected_asset_scheme_unsupported" as const,
+        };
       if (
         !["storage.googleapis.com", "flow-content.google"].includes(
           imageUrl.hostname,
         )
       )
-        return { reason: "flow_clip_selected_asset_source_invalid" };
+        return {
+          reason: "flow_clip_selected_asset_host_unsupported" as const,
+        };
       const ids = [
         ...new Set(
           imageUrl.pathname
