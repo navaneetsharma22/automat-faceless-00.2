@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { PreparedVideoBatchRecord } from "../../../domain/batches/types";
 import type { VidsVideoGenerationOperation } from "../../../domain/jobs/vidsVideoGeneration";
 import type { VidsVideoQueueRecord } from "../../../domain/jobs/vidsVideoQueue";
+import { VIDS_VIDEO_DISPATCH_GAP_MS } from "../../../domain/jobs/vidsVideoQueue";
 import { FoundationClientError, type createFoundationClient } from "../../../shared/messageClient";
 import { Button } from "../../components/Button";
 import styles from "./VidsPreparedBatchReview.module.css";
@@ -393,14 +394,14 @@ function QueueClock({ queue, now }: { queue: VidsQueueSnapshot; now: number }) {
   const readiness = queue.state === "checking_generate" && queue.readinessDeadlineAt !== null;
   if (!cooldown && !readiness) return <p className={styles.queueClock} role="status">{queue.state === "preparing" ? "Preparing next shot" : "Starting queue"}</p>;
   const start = cooldown ? queue.lastDispatchAt! : queue.readinessStartedAt ?? now;
-  const deadline = cooldown ? start + 50_000 : queue.readinessDeadlineAt!;
+  const deadline = cooldown ? start + VIDS_VIDEO_DISPATCH_GAP_MS : queue.readinessDeadlineAt!;
   const duration = deadline - start;
   const remaining = Math.max(0, deadline - now);
   const elapsedPercent = Math.min(100, Math.max(0, ((duration - remaining) / duration) * 100));
   const formatted = `${String(Math.floor(remaining / 60_000)).padStart(2, "0")}:${String(Math.floor((remaining % 60_000) / 1000)).padStart(2, "0")}`;
   return <div className={styles.clock}>
     <div className={styles.clockLabel}><span>{remaining === 0 ? (cooldown ? "Preparing next shot" : "Checking Generate availability") : `${cooldown ? "Next prompt in" : "Waiting for Generate"} ${formatted}`}</span><strong>{formatted}</strong></div>
-    <div className={styles.progressTrack} role="progressbar" aria-label={cooldown ? "50-second dispatch interval" : "Generate readiness window"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(elapsedPercent)}><span style={{ width: `${elapsedPercent}%` }} /></div>
+    <div className={styles.progressTrack} role="progressbar" aria-label={cooldown ? "25-second dispatch interval" : "Generate readiness window"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(elapsedPercent)}><span style={{ width: `${elapsedPercent}%` }} /></div>
   </div>;
 }
 

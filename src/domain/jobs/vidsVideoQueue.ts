@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const VIDS_VIDEO_DISPATCH_GAP_MS = 50_000 as const;
+export const VIDS_VIDEO_DISPATCH_GAP_MS = 25_000 as const;
 export const VIDS_VIDEO_READINESS_TIMEOUT_MS = 60_000 as const;
 export const VIDS_VIDEO_QUEUE_STATES = ["ready", "cooldown", "preparing", "checking_generate", "waiting_for_tab", "paused", "stopped", "blocked", "all_sent"] as const;
 export const VIDS_VIDEO_QUEUE_ITEM_STATES = ["pending", "transitioning", "attaching", "entering_prompt", "checking_generate", "sending", "sent", "blocked", "uncertain"] as const;

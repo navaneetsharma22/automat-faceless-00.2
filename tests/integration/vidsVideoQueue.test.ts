@@ -670,7 +670,7 @@ describe("P10.3 isolated Vids timed queue", () => {
     const sent = await f.waitForQueue(started.queueId, (value) => value?.state === "cooldown");
     const firstReceipt = sent!.items[0]!.dispatchReceipt;
     expect(sent!.nextActionAt).toBe(firstReceipt!.storedAt + VIDS_VIDEO_DISPATCH_GAP_MS);
-    expect(f.alarms.create).toHaveBeenCalledWith(`${VIDS_VIDEO_QUEUE_ALARM_PREFIX}${started.queueId}`, { when: sent!.nextActionAt });
+    expect(f.alarms.create).toHaveBeenCalledWith(`${VIDS_VIDEO_QUEUE_ALARM_PREFIX}${started.queueId}`, { when: Math.max(sent!.nextActionAt!, f.now() + 30_000) });
     f.transitionFromPrevious.mockRejectedValueOnce(new Error("synthetic page injection failure"));
     f.advance(VIDS_VIDEO_DISPATCH_GAP_MS);
 
@@ -1114,7 +1114,7 @@ describe("P10.3 isolated Vids timed queue", () => {
     expect((await f.repositories.getVidsVideoQueue(queue.queueId))?.items[3]).toMatchObject({ state: "blocked", reason: "vids_target_changed_before_composer_transition" });
   });
 
-  it("adopts only the exact durable Shot 1 receipt, observes the 50-second gap, then dispatches Shot 2 once", async () => {
+  it("adopts only the exact durable Shot 1 receipt, schedules Shot 2 25 seconds after its receipt, then dispatches once", async () => {
     const f = await setup();
     const first = f.batch.items[0]!;
     const op: VidsVideoGenerationOperation = { id: "existing-shot-1", preparedBatchId: batchId, workspaceId: "workspace", itemId: first.itemId, canonicalShotId: first.canonicalShotId, promptHash: first.contentHash, referenceId: first.reference.referenceId, referenceSha256: first.reference.sha256, preIntentReferenceProofSource: "preview_blob_sha256", activationReferenceProofSource: "preview_blob_sha256", tabId: 9, canonicalTarget: f.batch.target.canonicalTarget, documentId: "doc", attemptId: "66666666-6666-4666-8666-666666666666", status: "dispatched", promptReadback: { serialization: "contenteditable_blocks_v1", expectedSha256: first.contentHash, actualSha256: first.contentHash, immediateMatch: true, settledMatch: true, stableReads: 3, verifiedAt: 500 }, activationAttempted: true, activationCount: 1, dispatchedAt: 500, createdAt: 400, updatedAt: 500 };
@@ -1122,6 +1122,9 @@ describe("P10.3 isolated Vids timed queue", () => {
     const queue = await f.handler.start(batchId);
     expect(queue.items[0]).toMatchObject({ state: "sent", dispatchReceipt: { attemptId: op.attemptId, storedAt: 500 } });
     await f.waitForQueue(queue.queueId, (value) => value?.state === "cooldown");
+    const cooldown = await f.repositories.getVidsVideoQueue(queue.queueId);
+    expect(cooldown?.nextActionAt).toBe(op.dispatchedAt! + 25_000);
+    expect(cooldown?.cooldownDeadlineAt).toBe(op.dispatchedAt! + 25_000);
     expect(f.generate).not.toHaveBeenCalled();
     f.advance(VIDS_VIDEO_DISPATCH_GAP_MS - (f.now() - 500));
     const after = await f.handler.onAlarm(`${VIDS_VIDEO_QUEUE_ALARM_PREFIX}${queue.queueId}`);

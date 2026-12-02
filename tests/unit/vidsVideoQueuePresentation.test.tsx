@@ -61,16 +61,16 @@ describe("P10.3 Vids queue presentation", () => {
     const now = Date.now();
     const queue = {
       queueId: `vids-video:${batch.id}`, preparedBatchId: batch.id, state, items, revision: 1, createdAt: 1, updatedAt: 1,
-      lastDispatchAt: sent ? now - 1000 : null, cooldownDeadlineAt: sent ? now + 49_000 : null,
+      lastDispatchAt: sent ? now - 1000 : null, cooldownDeadlineAt: sent ? now + 24_000 : null,
       readinessStartedAt: state === "checking_generate" ? now : null, readinessDeadlineAt: state === "checking_generate" ? now + 60_000 : null,
-      nextActionAt: sent || state === "checking_generate" ? now + 49_000 : null, pauseReason: ["paused", "stopped", "blocked"].includes(state) ? "test_reason" : undefined, runId: "run",
+      nextActionAt: sent || state === "checking_generate" ? now + 24_000 : null, pauseReason: ["paused", "stopped", "blocked"].includes(state) ? "test_reason" : undefined, runId: "run",
     };
     const client = { request: vi.fn(async (type: string) => type === "vids.videoQueue.get" ? queue : type === "vids.video.getAttachmentStatus" ? { status: "not_started" } : type === "vids.video.getReferencePreview" ? null : null) };
     host = document.createElement("div"); document.body.append(host); root = createRoot(host);
     await act(async () => { root!.render(createElement(VidsPreparedBatchReview, { preparedBatch: batch, persistenceClient: client as never })); await Promise.resolve(); });
     expect(host.textContent).toContain(statusText);
     expect(host.textContent).toContain(detailText);
-    expect(Boolean(host.querySelector('[aria-label="50-second dispatch interval"], [aria-label="Generate readiness window"]'))).toBe(hasCountdown);
+    expect(Boolean(host.querySelector('[aria-label="25-second dispatch interval"], [aria-label="Generate readiness window"]'))).toBe(hasCountdown);
   });
 
   it("confirms clearing only the blocked Vids queue revision", async () => {
