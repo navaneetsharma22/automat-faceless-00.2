@@ -1083,20 +1083,17 @@ export function createFlowDownloadDiagnosticManager(
         observed.add(key);
       }
       if (page.scroll.atBottom) {
-        if (job.asbPreviewRotationObserved && job.processedPermanentKeys) {
-          const observedPermanent = new Set(
-            [...observed].filter((key) => key.startsWith("asset:") || key.startsWith("clip:")),
-          );
-          const expectedPermanent = new Set(
-            [...job.processedPermanentKeys].filter((key) => key.startsWith("asset:")),
-          );
-          const allPermanentMatch = [...expectedPermanent].every((key) =>
-            observedPermanent.has(key),
-          );
-          return allPermanentMatch && observed.size >= job.processedPermanentKeys.size
+        const allObservedPermanent =
+          observed.size > 0 &&
+          [...observed].every((key) => key.startsWith("asset:") || key.startsWith("clip:"));
+        if (allObservedPermanent && job.processedPermanentKeys) {
+          return observed.size === job.processedPermanentKeys.size &&
+            [...job.processedPermanentKeys].every((key) => observed.has(key))
             ? undefined
             : "inventory_mismatch";
         }
+        if (job.asbPreviewRotationObserved)
+          return "inventory_mismatch";
         const expected = job.inventoryKeys;
         return observed.size === expected.size && [...expected].every((key) => observed.has(key))
           ? undefined
@@ -2389,9 +2386,9 @@ export function createFlowDownloadDiagnosticManager(
           )),
         );
 
-      const syncDiscoveredCount = (currentWindowCards: FlowProjectVideoCard[], slotFloor = 0) => {
+      const syncDiscoveredCount = (currentWindowCards: FlowProjectVideoCard[]) => {
         const activePendingCards = currentWindowCards.filter(
-          (card, index) => index >= slotFloor && !isCardHandledInRun(card),
+          (card) => !isCardHandledInRun(card),
         );
         job.discoveredKeys.clear();
         for (const key of processedPermanentKeys) job.discoveredKeys.add(key);
@@ -2628,6 +2625,7 @@ export function createFlowDownloadDiagnosticManager(
         let initialWindowValidated = false;
         let previousBoundary = "";
         let stableBoundaryReads = 0;
+        let totalRotationReopens = 0;
         for (let scrollStep = 0; scrollStep <= FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS; scrollStep += 1) {
           if (job.cancelRequested) throw new Error("flow_project_video_import_cancelled");
           target = await verifyImportTarget(job);
@@ -2646,14 +2644,13 @@ export function createFlowDownloadDiagnosticManager(
             break;
           }
 
-          let windowSlotCursor = 0;
-          let slotFloor = 0;
+          let consecutiveRotationReopens = 0;
           let latestWindowPage = windowPage;
           while (!job.cancelRequested) {
             if (!initialWindowValidated) {
               const validationError = validateWindowCards(latestWindowPage.cards, "initial_inventory");
               if (validationError) {
-                syncDiscoveredCount(latestWindowPage.cards, slotFloor);
+                syncDiscoveredCount(latestWindowPage.cards);
                 stopReason = validationError;
                 terminal = "incomplete";
                 break;
@@ -2675,7 +2672,7 @@ export function createFlowDownloadDiagnosticManager(
               }
               const validationError = validateWindowCards(latestWindowPage.cards, activeStage);
               if (validationError) {
-                syncDiscoveredCount(latestWindowPage.cards, slotFloor);
+                syncDiscoveredCount(latestWindowPage.cards);
                 if (!startedProcessingCandidates) stopReason = validationError;
                 else stopReason = "coverage_unproven";
                 terminal = "incomplete";
@@ -2689,26 +2686,16 @@ export function createFlowDownloadDiagnosticManager(
               }
             }
 
-            const unhandledEntries = latestWindowPage.cards
-              .map((card, index) => ({ card, index }))
-              .filter(({ card }) => !isCardHandledInRun(card));
+            syncDiscoveredCount(latestWindowPage.cards);
 
-            const anyKnownInWindow = latestWindowPage.cards.some(isCardHandledInRun);
-            if (!anyKnownInWindow && windowSlotCursor > 0) {
-              slotFloor = Math.max(slotFloor, windowSlotCursor);
-              job.asbPreviewRotationObserved = true;
-            }
-            syncDiscoveredCount(latestWindowPage.cards, slotFloor);
+            const selectedCard = latestWindowPage.cards.find(
+              (card) => !isCardHandledInRun(card),
+            );
 
-            const selectedEntry = slotFloor > 0
-              ? unhandledEntries.find((entry) => entry.index >= slotFloor)
-              : unhandledEntries[0];
-
-            if (!selectedEntry) break;
+            if (!selectedCard) break;
 
             startedProcessingCandidates = true;
             activeStage = "next_candidate_lookup";
-            const selectedCard = selectedEntry.card;
             const windowScrollTop = latestWindowPage.scroll.top;
 
             if (selectedCard.assetId && selectedCard.assetStatus === "unique") {
@@ -2732,11 +2719,10 @@ export function createFlowDownloadDiagnosticManager(
                         : code.includes("selected_asset")
                           ? "detail_selected_asset_missing"
                           : "detail_stage_unclassified";
-                addProjectVideoUnresolved(job, selectedCard, reason);
+                markUnresolvedCard(selectedCard, reason);
                 processedPermanentKeys.add(`asset:${selectedCard.assetId}`);
                 syncDiscoveredCount(latestWindowPage.cards);
                 completeStage("next_candidate_lookup");
-                windowSlotCursor = selectedEntry.index + 1;
                 if (reason === "navigation_changed") throw error;
                 target = await verifyImportTarget(job);
                 latestWindowPage = await readSettledWindowPage(target.binding);
@@ -2746,6 +2732,7 @@ export function createFlowDownloadDiagnosticManager(
                 ...resolved.clip,
                 title: sanitizeFlowProjectVideoTitle(resolved.clip.title),
               });
+              consecutiveRotationReopens = 0;
               processedAssetIds.add(selectedCard.assetId);
               processedClipIds.add(saved.record.clipId);
               processedPermanentKeys.add(`asset:${selectedCard.assetId}`);
@@ -2760,7 +2747,6 @@ export function createFlowDownloadDiagnosticManager(
               completeStage("next_candidate_lookup");
               recordRestorationWarning(resolved.restorationWarning);
               if (resolved.restorationWarning) break;
-              windowSlotCursor = selectedEntry.index + 1;
             } else {
               let resolved: Awaited<ReturnType<typeof resolveNativeNavigationCandidate>>;
               try {
@@ -2855,6 +2841,7 @@ export function createFlowDownloadDiagnosticManager(
                   stopReason = "coverage_unproven";
                   break;
                 }
+                consecutiveRotationReopens = 0;
                 processedClipIds.add(verifiedClipId);
                 processedPermanentKeys.add(`clip:${verifiedClipId}`);
                 const routeOnlyResolved = resolved.clip.detailIdentityEvidence === "route_only_preview";
@@ -2868,15 +2855,26 @@ export function createFlowDownloadDiagnosticManager(
                 };
               } else {
                 job.asbPreviewRotationObserved = true;
-                slotFloor = Math.max(slotFloor, selectedEntry.index + 1);
+                consecutiveRotationReopens += 1;
+                totalRotationReopens += 1;
               }
               if (selectedCard.observationFingerprint)
                 processedFingerprints.add(selectedCard.observationFingerprint);
-              windowSlotCursor = selectedEntry.index + 1;
-              syncDiscoveredCount(latestWindowPage.cards, slotFloor);
+              syncDiscoveredCount(latestWindowPage.cards);
               completeStage("next_candidate_lookup");
               recordRestorationWarning(resolved.restorationWarning);
               if (resolved.restorationWarning) break;
+              const maxConsecutiveRotationReopens = Math.max(8, latestWindowPage.cards.length + 2);
+              if (
+                consecutiveRotationReopens >= maxConsecutiveRotationReopens ||
+                totalRotationReopens >= FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS
+              ) {
+                stopAtStage("next_candidate_lookup", "identity_deduplication_unavailable");
+                terminal = "incomplete";
+                scanComplete = false;
+                stopReason = "coverage_unproven";
+                break;
+              }
             }
 
             if (job.cancelRequested)

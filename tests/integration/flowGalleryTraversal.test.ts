@@ -35,6 +35,7 @@ function createTraversalHarness(options: {
   scrollItemStride?: number;
   delayedGalleryRenderReads?: number;
   cardMediaPathForIndex?: (index: number, context: { restoreCount: number; snapshotReadCount: number }) => string;
+  windowIndicesForState?: (context: { step: number; top: number; restoreCount: number; snapshotReadCount: number }) => number[];
   recycleOnceEveryRestores?: number;
   replaceDocumentOnRestore?: boolean;
   mutateAfterFirstRestore?: boolean;
@@ -157,18 +158,20 @@ function createTraversalHarness(options: {
       forceGalleryRerender = false;
       lastRenderedTop = top;
       const step = Math.floor(Math.max(0, top) / 375);
-      const indices = options.nonOverflowingTwoClips
-        ? [0, 1]
-        : options.viewportCardCount !== undefined
-          ? (() => {
-              const first = Math.min(Math.max(0, activeClipCount - options.viewportCardCount), step * scrollStride);
-              const count = Math.min(options.viewportCardCount, activeClipCount - first);
-              return Array.from({ length: count }, (_, offset) => first + offset);
-            })()
-          : (() => {
-              const first = Math.min(activeClipCount - 1, step);
-              return first < activeClipCount - 1 ? [first, first + 1] : [first];
-            })();
+      const indices = options.windowIndicesForState
+        ? options.windowIndicesForState({ step, top, restoreCount, snapshotReadCount })
+        : options.nonOverflowingTwoClips
+          ? [0, 1]
+          : options.viewportCardCount !== undefined
+            ? (() => {
+                const first = Math.min(Math.max(0, activeClipCount - options.viewportCardCount), step * scrollStride);
+                const count = Math.min(options.viewportCardCount, activeClipCount - first);
+                return Array.from({ length: count }, (_, offset) => first + offset);
+              })()
+            : (() => {
+                const first = Math.min(activeClipCount - 1, step);
+                return first < activeClipCount - 1 ? [first, first + 1] : [first];
+              })();
       if (options.duplicateAfterScroll && options.offscreenCardIndex !== undefined &&
         scrolledIntoViewIndices.has(options.offscreenCardIndex))
         indices.push(options.offscreenCardIndex);
@@ -197,10 +200,15 @@ function createTraversalHarness(options: {
       const owners = [...gallery.querySelectorAll("flow-grid-tile-container")];
       maxMountedCardCount = Math.max(maxMountedCardCount, owners.length);
       const firstIndexInDom = filteredIndices[0] ?? 0;
-      for (const owner of owners) {
+      for (let domPosition = 0; domPosition < owners.length; domPosition += 1) {
+        const owner = owners[domPosition]!;
         const index = Number(owner.getAttribute("data-test-index"));
-        const left = (index % 3) * 240;
-        const row = Math.max(0, Math.floor((index - firstIndexInDom) / 3));
+        const left = options.windowIndicesForState
+          ? (domPosition % 3) * 240
+          : (index % 3) * 240;
+        const row = options.windowIndicesForState
+          ? Math.floor(domPosition / 3)
+          : Math.max(0, Math.floor((index - firstIndexInDom) / 3));
         Object.defineProperty(owner, "getBoundingClientRect", { value: () => {
           const offscreen = index === options.offscreenCardIndex && !scrolledIntoViewIndices.has(index);
           const rectTop = offscreen ? 900 : 100 + row * 140;
@@ -1288,12 +1296,10 @@ describe("Flow Gallery traversal production integration", () => {
       recycleOnceEveryRestores: 7,
       useRealDetailReader: true,
       cardTitle: "White serpent gliding in swamp",
-      cardMediaPathForIndex: (index, { restoreCount }) => {
-        const epoch = Math.floor(restoreCount / 10);
-        return restoreCount % 2 === 0
-          ? `u/0/asb/opaque-preview-${index}-e${epoch}=s512`
-          : `asb/opaque-preview-${index}-e${epoch}=s1600-rw`;
-      },
+      cardMediaPathForIndex: (index, { restoreCount }) =>
+        restoreCount % 2 === 0
+          ? `u/0/asb/opaque-preview-${index}=s512`
+          : `asb/opaque-preview-${index}=s1600-rw`,
       detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/detail-preview-${index}=s512`,
       detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${fiftyAssets[index]}`,
       detailVideoReadyAfterReads: 1,
@@ -1337,8 +1343,7 @@ describe("Flow Gallery traversal production integration", () => {
     );
 
     const clicksAfterFirstPass = clickRoutes.length;
-    expect(clicksAfterFirstPass).toBeGreaterThanOrEqual(50);
-    expect(clicksAfterFirstPass).toBeLessThanOrEqual(65);
+    expect(clicksAfterFirstPass).toBe(50);
     await manager.startProjectVideoImport();
     progress = await manager.getProjectVideoImport();
     for (let index = 0; progress.status === "scanning" && index < 20_000; index += 1) {
@@ -1356,9 +1361,229 @@ describe("Flow Gallery traversal production integration", () => {
     });
     expect(await repositories.listFlowClipImports()).toHaveLength(50);
     const pass2Clicks = clickRoutes.length - clicksAfterFirstPass;
-    expect(pass2Clicks).toBeGreaterThanOrEqual(50);
-    expect(pass2Clicks).toBeLessThanOrEqual(65);
+    expect(pass2Clicks).toBe(50);
     expect(getDetailMenuClicks()).toBe(0);
     harness.dispose();
   }, 90_000);
+
+  it("imports an unprocessed card reordered before the cursor during ASB rotation and refuses false complete coverage", async () => {
+    const fourClips = allClips.slice(0, 4);
+    const fourAssets = allSelectedAssets.slice(0, 4);
+    const harness = createTraversalHarness({
+      clipCount: 4,
+      clipIds: fourClips,
+      selectedAssetIds: fourAssets,
+      viewportCardCount: 4,
+      flowOrigin: true,
+      replaceDocumentOnRestore: true,
+      useRealDetailReader: true,
+      cardTitle: "White serpent gliding in swamp",
+      windowIndicesForState: ({ restoreCount }) => (restoreCount >= 2 ? [2, 0, 1, 3] : [0, 1, 2, 3]),
+      cardMediaPathForIndex: (index, { restoreCount }) =>
+        `asb/opaque-preview-${index}-r${restoreCount >= 2 ? 1 : 0}=s512`,
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/detail-preview-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${fourAssets[index]}`,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const { manager, repositories, clickRoutes, getDetailMenuClicks } = await harness.setup();
+
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 5000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "incomplete",
+      scanCompleteness: "incomplete",
+      reason: "coverage_unproven",
+      stopStage: "final_coverage_validation",
+      stopReason: "inventory_mismatch",
+      imported: 4,
+      alreadyPresent: 0,
+      unresolved: 0,
+    });
+    expect(new Set(clickRoutes).size).toBe(4);
+    expect(getDetailMenuClicks()).toBe(0);
+
+    const rows = await repositories.listFlowClipImports();
+    expect(rows).toHaveLength(4);
+    expect(rows.map((row) => [row.clipId, row.sourceVideoId, row.sourceVideoIdentitySource])).toEqual(
+      fourClips.map((clipId, index) => [clipId, fourAssets[index], "detail_video_src"]),
+    );
+
+    const clicksBeforeReimport = clickRoutes.length;
+    await manager.startProjectVideoImport();
+    progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 5000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "completed",
+      scanCompleteness: "complete",
+      discovered: 4,
+      imported: 0,
+      alreadyPresent: 4,
+      unresolved: 0,
+    });
+    expect(await repositories.listFlowClipImports()).toHaveLength(4);
+    expect(clickRoutes.length - clicksBeforeReimport).toBe(4);
+    harness.dispose();
+  }, 15_000);
+
+  it("imports a new clip inserted before the cursor after restoration without skipping or duplicate rows", async () => {
+    const fourClips = allClips.slice(0, 4);
+    const fourAssets = allSelectedAssets.slice(0, 4);
+    const harness = createTraversalHarness({
+      clipCount: 4,
+      clipIds: fourClips,
+      selectedAssetIds: fourAssets,
+      viewportCardCount: 4,
+      flowOrigin: true,
+      replaceDocumentOnRestore: true,
+      useRealDetailReader: true,
+      cardTitle: "White serpent gliding in swamp",
+      windowIndicesForState: ({ restoreCount }) => (restoreCount >= 2 ? [3, 0, 1, 2] : [0, 1, 2]),
+      cardMediaPathForIndex: (index, { restoreCount }) =>
+        `asb/opaque-preview-${index}-r${restoreCount >= 2 ? 1 : 0}=s512`,
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/detail-preview-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${fourAssets[index]}`,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const { manager, repositories, clickRoutes, getDetailMenuClicks } = await harness.setup();
+
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 5000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "incomplete",
+      scanCompleteness: "incomplete",
+      reason: "coverage_unproven",
+      stopStage: "final_coverage_validation",
+      stopReason: "inventory_mismatch",
+      imported: 4,
+      alreadyPresent: 0,
+      unresolved: 0,
+    });
+    expect(new Set(clickRoutes).size).toBe(4);
+    expect(getDetailMenuClicks()).toBe(0);
+
+    const rows = await repositories.listFlowClipImports();
+    expect(rows).toHaveLength(4);
+    expect(rows.map((row) => row.clipId)).toEqual([fourClips[0], fourClips[1], fourClips[3], fourClips[2]]);
+
+    await manager.startProjectVideoImport();
+    progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 5000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "completed",
+      scanCompleteness: "complete",
+      discovered: 4,
+      imported: 0,
+      alreadyPresent: 4,
+      unresolved: 0,
+    });
+    expect(await repositories.listFlowClipImports()).toHaveLength(4);
+    harness.dispose();
+  }, 15_000);
+
+  it("refuses complete coverage when one clip is replaced by another at the same total count after ASB rotation", async () => {
+    const fourClips = allClips.slice(0, 4);
+    const fourAssets = allSelectedAssets.slice(0, 4);
+    const harness = createTraversalHarness({
+      clipCount: 3,
+      clipIds: fourClips,
+      selectedAssetIds: fourAssets,
+      viewportCardCount: 2,
+      scrollItemStride: 1,
+      flowOrigin: true,
+      replaceDocumentOnRestore: true,
+      useRealDetailReader: true,
+      cardTitle: "White serpent gliding in swamp",
+      windowIndicesForState: ({ step, restoreCount }) =>
+        step === 0
+          ? restoreCount >= 5
+            ? [3, 1]
+            : [0, 1]
+          : [1, 2],
+      cardMediaPathForIndex: (index, { restoreCount }) =>
+        `asb/opaque-preview-${index}-r${restoreCount >= 2 ? 1 : 0}=s512`,
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/detail-preview-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${fourAssets[index]}`,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const { manager, repositories, clickRoutes, getDetailMenuClicks } = await harness.setup();
+
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 5000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "incomplete",
+      scanCompleteness: "incomplete",
+      reason: "coverage_unproven",
+      stopStage: "final_coverage_validation",
+      stopReason: "inventory_mismatch",
+      imported: 3,
+      alreadyPresent: 0,
+      unresolved: 0,
+      pendingCandidates: 0,
+    });
+    expect(new Set(clickRoutes).size).toBe(3);
+    expect(getDetailMenuClicks()).toBe(0);
+    const rows = await repositories.listFlowClipImports();
+    expect(rows).toHaveLength(3);
+    expect(rows.map((row) => row.clipId)).toEqual(fourClips.slice(0, 3));
+    harness.dispose();
+  }, 15_000);
+
+  it("halts boundedly instead of reopening endlessly when ASB tokens mutate on every restore", async () => {
+    const harness = createTraversalHarness({
+      clipCount: 3,
+      viewportCardCount: 3,
+      flowOrigin: true,
+      replaceDocumentOnRestore: true,
+      useRealDetailReader: true,
+      cardTitle: "White serpent gliding in swamp",
+      cardMediaPathForIndex: (index, { restoreCount }) =>
+        `asb/opaque-preview-${index}-r${restoreCount}=s512`,
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/detail-preview-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${allSelectedAssets[index]}`,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const { manager, repositories, clickRoutes } = await harness.setup();
+
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 5000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "incomplete",
+      scanCompleteness: "incomplete",
+      reason: "coverage_unproven",
+      stopStage: "next_candidate_lookup",
+      stopReason: "identity_deduplication_unavailable",
+      imported: 1,
+      unresolved: 0,
+    });
+    expect(progress.pendingCandidates).toBe(2);
+    expect(clickRoutes.length).toBeLessThanOrEqual(12);
+    expect(await repositories.listFlowClipImports()).toHaveLength(1);
+    harness.dispose();
+  }, 15_000);
 });
