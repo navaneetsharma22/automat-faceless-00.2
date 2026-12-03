@@ -70,6 +70,13 @@ function createTraversalHarness(options: {
   offscreenCardIndex?: number;
   obscureAfterScroll?: boolean;
   duplicateAfterScroll?: boolean;
+  viewportSize?: { width: number; height: number };
+  composerObstruction?: {
+    obscuredIndex: number;
+    persistent?: boolean;
+    recycleOwnerOnReposition?: boolean;
+    ambiguousOnReposition?: boolean;
+  };
 } = {}) {
   const resolvedClipIds = options.clipIds ?? allClips;
   const resolvedAssetIds = options.selectedAssetIds ?? allSelectedAssets;
@@ -81,6 +88,7 @@ function createTraversalHarness(options: {
   let galleryDocumentVersion = 1;
   let restoreCount = 0;
   let recycleTriggeredCount = 0;
+  let detachedOwnerClicks = 0;
   let totalOpenCalls = 0;
   let snapshotReadCount = 0;
   let maxMountedCardCount = 0;
@@ -120,8 +128,22 @@ function createTraversalHarness(options: {
       <flow-project-page class="cdk-virtual-scrollable page-container" style="overflow-y:auto">
         <flow-gallery></flow-gallery>
       </flow-project-page>
+      ${options.composerObstruction ? '<flow-base-prompt-box><textarea placeholder="Generate video"></textarea></flow-base-prompt-box>' : ""}
     </body>`, { url: `https://flow.google.com/project/${projectId}`, runScripts: "outside-only" });
     Object.defineProperty(page.window, "crypto", { configurable: true, value: webcrypto });
+    if (options.viewportSize) {
+      Object.defineProperties(page.window, {
+        innerWidth: { configurable: true, value: options.viewportSize.width },
+        innerHeight: { configurable: true, value: options.viewportSize.height },
+      });
+      Object.defineProperties(page.window.document.documentElement, {
+        clientWidth: { configurable: true, value: options.viewportSize.width },
+        clientHeight: { configurable: true, value: options.viewportSize.height },
+      });
+    }
+    const composerDescendant = page.window.document.querySelector("flow-base-prompt-box textarea");
+    const composerRect = { x: 313, y: 839, width: 660, height: 56, top: 839, right: 973, bottom: 895, left: 313, toJSON: () => ({}) };
+    const docRepositionedIndices = new Set<number>();
     const project = page.window.document.querySelector("flow-project-page")!;
     Object.defineProperties(project, {
       clientHeight: { configurable: true, value: options.nonOverflowingTwoClips ? 800 : 500 },
@@ -175,6 +197,11 @@ function createTraversalHarness(options: {
       if (options.duplicateAfterScroll && options.offscreenCardIndex !== undefined &&
         scrolledIntoViewIndices.has(options.offscreenCardIndex))
         indices.push(options.offscreenCardIndex);
+      if (
+        options.composerObstruction?.ambiguousOnReposition &&
+        docRepositionedIndices.has(options.composerObstruction.obscuredIndex)
+      )
+        indices.push(options.composerObstruction.obscuredIndex);
       if (options.reorderAfterRestore && restoreCount > 0) indices.reverse();
       const filteredIndices = removedForStop ? indices.filter((index) => index < 3) : indices;
       const host = options.flowOrigin ? "flow.google.com" : "flow-content.google";
@@ -209,7 +236,25 @@ function createTraversalHarness(options: {
         const row = options.windowIndicesForState
           ? Math.floor(domPosition / 3)
           : Math.max(0, Math.floor((index - firstIndexInDom) / 3));
+        const isComposerCard = options.composerObstruction?.obscuredIndex === index;
         Object.defineProperty(owner, "getBoundingClientRect", { value: () => {
+          if (isComposerCard) {
+            const cleared =
+              !options.composerObstruction?.persistent &&
+              docRepositionedIndices.has(index);
+            const cardTop = cleared ? 402 : 752;
+            return {
+              x: 248,
+              y: cardTop,
+              width: 503,
+              height: 283,
+              top: cardTop,
+              right: 751,
+              bottom: cardTop + 283,
+              left: 248,
+              toJSON: () => ({}),
+            };
+          }
           const offscreen = index === options.offscreenCardIndex && !scrolledIntoViewIndices.has(index);
           const rectTop = offscreen ? 900 : 100 + row * 140;
           return { x: left, y: rectTop, width: 200, height: 120, top: rectTop, right: left + 200, bottom: rectTop + 120, left, toJSON: () => ({}) };
@@ -217,11 +262,33 @@ function createTraversalHarness(options: {
         Object.defineProperty(owner, "scrollIntoView", { value: () => {
           scrollIntoViewIndices.push(index);
           scrolledIntoViewIndices.add(index);
+          docRepositionedIndices.add(index);
+          if (isComposerCard && !options.composerObstruction?.persistent)
+            project.scrollTop = Math.min(project.scrollHeight - project.clientHeight, project.scrollTop + 350);
           if (options.obscureAfterScroll) obscuredIndices.add(index);
-          forceGalleryRerender = true;
-          renderWindow(project.scrollTop);
+          const recycleOnComposerReposition =
+            isComposerCard && options.composerObstruction?.recycleOwnerOnReposition;
+          const shouldReRender =
+            Boolean(recycleOnComposerReposition) ||
+            Boolean(options.composerObstruction?.ambiguousOnReposition) ||
+            Boolean(options.duplicateAfterScroll) ||
+            options.offscreenCardIndex !== undefined;
+          if (recycleOnComposerReposition) {
+            recycleTriggeredCount += 1;
+            owner.addEventListener("click", () => {
+              if (!owner.isConnected) detachedOwnerClicks += 1;
+            });
+          }
+          if (shouldReRender) {
+            forceGalleryRerender = true;
+            renderWindow(project.scrollTop);
+          }
         } });
         owner.addEventListener("click", () => {
+          if (!owner.isConnected) {
+            detachedOwnerClicks += 1;
+            return;
+          }
           const clipId = resolvedClipIds[Number(owner.getAttribute("data-test-index"))]!;
           tabUrl = `https://flow.google.com/project/${projectId}/edit/${clipId}`;
           clickRoutes.push(tabUrl);
@@ -239,6 +306,14 @@ function createTraversalHarness(options: {
     renderWindow(0);
     Object.defineProperty(page.window.document, "elementFromPoint", {
       value: (x: number, y: number) => {
+        if (
+          composerDescendant &&
+          x >= composerRect.left &&
+          x <= composerRect.right &&
+          y >= composerRect.top &&
+          y <= composerRect.bottom
+        )
+          return composerDescendant;
         const owner = [...page.window.document.querySelectorAll("flow-grid-tile-container")].find((candidate) => {
           const rect = candidate.getBoundingClientRect();
           return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
@@ -511,6 +586,7 @@ function createTraversalHarness(options: {
         manager, repositories, pageReads, openResults, clickRoutes, detailIdentityReads, scrollIntoViewIndices,
         getDetailMenuClicks: () => detailMenuClicks,
         getRecycleTriggeredCount: () => recycleTriggeredCount,
+        getDetachedOwnerClicks: () => detachedOwnerClicks,
         getMaxMountedCardCount: () => maxMountedCardCount,
         getDetailRevalidationAttempts: () => detailRevalidationAttempts,
         getGalleryRevalidationAttempts: () => galleryRevalidationAttempts,
@@ -1583,6 +1659,247 @@ describe("Flow Gallery traversal production integration", () => {
     });
     expect(progress.pendingCandidates).toBe(2);
     expect(clickRoutes.length).toBeLessThanOrEqual(12);
+    expect(await repositories.listFlowClipImports()).toHaveLength(1);
+    harness.dispose();
+  }, 15_000);
+
+  it("repositions a card clipped by the live SEC 02 flow-base-prompt-box geometry and completes duplicate-free reimport", async () => {
+    const twoClips = allClips.slice(0, 2);
+    const twoAssets = allSelectedAssets.slice(0, 2);
+    const harness = createTraversalHarness({
+      clipCount: 2,
+      clipIds: twoClips,
+      selectedAssetIds: twoAssets,
+      viewportCardCount: 2,
+      viewportSize: { width: 1302, height: 927 },
+      composerObstruction: { obscuredIndex: 1 },
+      flowOrigin: true,
+      replaceDocumentOnRestore: true,
+      useRealDetailReader: true,
+      cardTitle: "Open sea waves rolling",
+      cardMediaPathForIndex: (index) => `asb/opaque-preview-${index}=s512`,
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/detail-preview-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${twoAssets[index]}`,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const {
+      manager,
+      repositories,
+      clickRoutes,
+      scrollIntoViewIndices,
+      getDetailMenuClicks,
+    } = await harness.setup();
+
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 5000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "completed",
+      scanCompleteness: "complete",
+      discovered: 2,
+      imported: 2,
+      alreadyPresent: 0,
+      unresolved: 0,
+      pendingCandidates: 0,
+    });
+    expect(scrollIntoViewIndices).toEqual([1]);
+    expect(clickRoutes).toEqual(
+      twoClips.map((clipId) => `https://flow.google.com/project/${projectId}/edit/${clipId}`),
+    );
+    expect(getDetailMenuClicks()).toBe(0);
+
+    const rows = await repositories.listFlowClipImports();
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => [row.clipId, row.sourceVideoId, row.sourceVideoIdentitySource])).toEqual(
+      twoClips.map((clipId, index) => [clipId, twoAssets[index], "detail_video_src"]),
+    );
+
+    await manager.startProjectVideoImport();
+    progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 5000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "completed",
+      scanCompleteness: "complete",
+      discovered: 2,
+      imported: 0,
+      alreadyPresent: 2,
+      unresolved: 0,
+    });
+    expect(scrollIntoViewIndices).toEqual([1, 1]);
+    expect(await repositories.listFlowClipImports()).toHaveLength(2);
+    harness.dispose();
+  }, 15_000);
+
+  it("reacquires a fresh owner and token when composer repositioning recycles the DOM card without clicking the detached owner", async () => {
+    const twoClips = allClips.slice(0, 2);
+    const twoAssets = allSelectedAssets.slice(0, 2);
+    const harness = createTraversalHarness({
+      clipCount: 2,
+      clipIds: twoClips,
+      selectedAssetIds: twoAssets,
+      viewportCardCount: 2,
+      viewportSize: { width: 1302, height: 927 },
+      composerObstruction: { obscuredIndex: 1, recycleOwnerOnReposition: true },
+      flowOrigin: true,
+      replaceDocumentOnRestore: true,
+      useRealDetailReader: true,
+      cardTitle: "Open sea waves rolling",
+      cardMediaPathForIndex: (index) => `asb/opaque-preview-${index}=s512`,
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/detail-preview-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${twoAssets[index]}`,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const {
+      manager,
+      repositories,
+      clickRoutes,
+      scrollIntoViewIndices,
+      getRecycleTriggeredCount,
+      getDetachedOwnerClicks,
+      getDetailMenuClicks,
+    } = await harness.setup();
+
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 5000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "completed",
+      scanCompleteness: "complete",
+      discovered: 2,
+      imported: 2,
+      alreadyPresent: 0,
+      unresolved: 0,
+    });
+    expect(scrollIntoViewIndices).toEqual([1]);
+    expect(getRecycleTriggeredCount()).toBe(1);
+    expect(getDetachedOwnerClicks()).toBe(0);
+    expect(clickRoutes).toEqual(
+      twoClips.map((clipId) => `https://flow.google.com/project/${projectId}/edit/${clipId}`),
+    );
+    expect(getDetailMenuClicks()).toBe(0);
+    expect(await repositories.listFlowClipImports()).toHaveLength(2);
+    harness.dispose();
+  }, 15_000);
+
+  it("refuses clicks and retains prior imports and pending evidence when composer obstruction persists after one bounded reposition", async () => {
+    const threeClips = allClips.slice(0, 3);
+    const threeAssets = allSelectedAssets.slice(0, 3);
+    const harness = createTraversalHarness({
+      clipCount: 3,
+      clipIds: threeClips,
+      selectedAssetIds: threeAssets,
+      viewportCardCount: 3,
+      viewportSize: { width: 1302, height: 927 },
+      composerObstruction: { obscuredIndex: 1, persistent: true },
+      flowOrigin: true,
+      replaceDocumentOnRestore: true,
+      useRealDetailReader: true,
+      cardTitle: "Open sea waves rolling",
+      cardMediaPathForIndex: (index) => `asb/opaque-preview-${index}=s512`,
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/detail-preview-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${threeAssets[index]}`,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const {
+      manager,
+      repositories,
+      clickRoutes,
+      scrollIntoViewIndices,
+      getDetailMenuClicks,
+    } = await harness.setup();
+
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 5000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "incomplete",
+      scanCompleteness: "incomplete",
+      reason: "coverage_unproven",
+      stopStage: "next_candidate_lookup",
+      stopReason: "native_card_obscured",
+      discovered: 3,
+      imported: 1,
+      alreadyPresent: 0,
+      unresolved: 1,
+      pendingCandidates: 1,
+    });
+    expect(scrollIntoViewIndices).toEqual([1]);
+    expect(clickRoutes).toEqual([
+      `https://flow.google.com/project/${projectId}/edit/${threeClips[0]}`,
+    ]);
+    expect(getDetailMenuClicks()).toBe(0);
+    const rows = await repositories.listFlowClipImports();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.clipId).toBe(threeClips[0]);
+    harness.dispose();
+  }, 15_000);
+
+  it("refuses clicks cleanly when repositioning an obscured card produces ambiguous owners", async () => {
+    const threeClips = allClips.slice(0, 3);
+    const threeAssets = allSelectedAssets.slice(0, 3);
+    const harness = createTraversalHarness({
+      clipCount: 3,
+      clipIds: threeClips,
+      selectedAssetIds: threeAssets,
+      viewportCardCount: 3,
+      viewportSize: { width: 1302, height: 927 },
+      composerObstruction: { obscuredIndex: 1, ambiguousOnReposition: true },
+      flowOrigin: true,
+      replaceDocumentOnRestore: true,
+      useRealDetailReader: true,
+      cardTitle: "Open sea waves rolling",
+      cardMediaPathForIndex: (index) => `asb/opaque-preview-${index}=s512`,
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/detail-preview-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${threeAssets[index]}`,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const {
+      manager,
+      repositories,
+      clickRoutes,
+      scrollIntoViewIndices,
+      getDetailMenuClicks,
+    } = await harness.setup();
+
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 5000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "incomplete",
+      scanCompleteness: "incomplete",
+      reason: "coverage_unproven",
+      stopStage: "next_candidate_lookup",
+      stopReason: "native_traversal_ambiguous",
+      discovered: 3,
+      imported: 1,
+      alreadyPresent: 0,
+      unresolved: 1,
+      pendingCandidates: 1,
+    });
+    expect(scrollIntoViewIndices).toEqual([1]);
+    expect(clickRoutes).toEqual([
+      `https://flow.google.com/project/${projectId}/edit/${threeClips[0]}`,
+    ]);
+    expect(getDetailMenuClicks()).toBe(0);
     expect(await repositories.listFlowClipImports()).toHaveLength(1);
     harness.dispose();
   }, 15_000);
