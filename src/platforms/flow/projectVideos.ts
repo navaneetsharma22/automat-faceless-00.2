@@ -932,14 +932,18 @@ export async function inspectFlowProjectVideosInPage(input: {
       let clickTarget: HTMLElement;
       if (nativeNavigation) {
         let hitTest = safeCardClickTarget(cardElement);
-        if (hitTest.reason === "outside_viewport") {
+        if (hitTest.reason === "outside_viewport" || hitTest.reason === "obscured") {
+          const initialFailureReason =
+            hitTest.reason === "obscured"
+              ? "native_card_obscured"
+              : "native_card_outside_viewport";
           if (!input.expectedObservationFingerprint ||
             typeof (cardElement as HTMLElement).scrollIntoView !== "function")
-            return blocked("native_card_outside_viewport", snapshots);
+            return blocked(initialFailureReason, snapshots);
           try {
             (cardElement as HTMLElement).scrollIntoView({ block: "center", inline: "nearest" });
           } catch {
-            return blocked("native_card_outside_viewport", snapshots);
+            return blocked(initialFailureReason, snapshots);
           }
           const selectedAfterScroll = resolveVideosNavigation();
           if (location.href !== initialLocation || !project.isConnected ||

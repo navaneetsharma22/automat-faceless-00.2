@@ -1437,3 +1437,22 @@ Review of the `slotFloor` / `asbPreviewRotationObserved` logic built in `automat
 - **Scoped ESLint**: **PASS** (0 errors across modified Flow source and test files).
 - **Production build (`tsc -b; node tools/build.mjs`)**: **PASS**, build ID **`automat-faceless-0.1.0-mx70k3l5`** (8 JavaScript bundles validated).
 - **Live Chrome / Flow acceptance**: **NOT_RUN** (no browser/extension runtime in sandbox). Load `automat-faceless-0.1.0-mx70k3l5` without resetting storage to verify on the live Flow project.
+
+## Flow Downloads recoverable composer obstruction on open - 3 December 2026
+
+### Live evidence (SEC 02 Videos Gallery)
+
+User-supplied live DOM geometry on the connected `SEC 02` Videos Gallery (`1302x927` viewport): card `"Open sea waves rolling"` had rect approximately `(248, 752, 503x283)`. All `6` in-viewport sample points missed the card owner (`(500, 851)` hit a descendant of `flow-base-prompt-box` at `(313, 839, 660x56)`), while the card remained exposed higher up at `(500, 792)`. Scrolling down `350px` moved the card to `y = 402` where all `9` sample points hit its owner. This establishes recoverable composer overlap on `SEC 02`; it does not establish the exact obstruction cause on the earlier project.
+
+### Demonstrated cause and scoped fix
+
+- In `inspectFlowProjectVideosInPage` (`action: "open"`, [src/platforms/flow/projectVideos.ts](file:///c:/Users/ASUS/Desktop/automat-faceless-roadmap-2026-10-28/src/platforms/flow/projectVideos.ts)), `safeCardClickTarget` checks sample points against the full window viewport rather than fixed floating chrome, so a partially covered card still has `points.length > 0` and returned `reason: "obscured"` immediately without attempting the existing bounded scroll/reacquire path used for `outside_viewport`.
+- Extended that single bounded reposition path in `action: "open"` from `hitTest.reason === "outside_viewport"` to `hitTest.reason === "outside_viewport" || hitTest.reason === "obscured"`, keeping distinct failure codes (`native_card_obscured` vs `native_card_outside_viewport`) when `expectedObservationFingerprint` or `scrollIntoView` is unavailable or fails. After `scrollIntoView({ block: "center", inline: "nearest" })`, the handler runs the existing route/project check, 50ms settle retry if temporarily unmounted, ambiguity/missing checks, fresh `nativeCardToken`/binding/generation/attachment checks, immediate `readCard` observation recheck, and repeated `safeCardClickTarget` hit-test before clicking once. Persistent obstruction (`native_card_obscured`) or ambiguous reacquisition (`native_traversal_ambiguous`) continues to refuse clicks and retain prior imports/pending evidence.
+
+### Offline regressions and checks
+
+- **Vitest**: **10 files / 167 tests PASS** (`tests/integration/flowGalleryTraversal.test.ts` 37/37, adding 4 production-reader tests reproducing the measured `1302x927` / `flow-base-prompt-box` geometry + `350px` scroll to `y = 402` with duplicate-free reimport, DOM owner recycling during repositioning without clicking the detached owner, persistent obstruction refusal after 1 bounded reposition retaining prior imports/pending counts, and ambiguous owner refusal during repositioning, while retaining coverage/reorder/50-clip suites; `tests/unit/flowProjectVideos.test.ts` 29/29; `tests/unit/flowClipImport.test.ts` 9/9; `tests/integration/flowClipImport.test.ts` 51/51; `tests/unit/flowClipDownload.test.ts` 12/12; `tests/integration/flowClipDownload.test.ts` 7/7; `tests/integration/flowClipDownloadProof.test.ts` 2/2; `tests/unit/providerDownloads.test.tsx` 1/1; `tests/unit/vidsClipCutterProgress.test.tsx` 11/11; `tests/unit/vidsClipCutterPlanner.test.ts` 8/8).
+- **Typecheck (`tsc --noEmit`)**: **PASS**.
+- **Scoped ESLint**: **PASS**.
+- **Production build (`tsc -b; node tools/build.mjs`)**: **PASS**, build ID **`automat-faceless-0.1.0-mx71o33a`** (`8 JavaScript bundles` validated).
+- **Live Chrome / Flow acceptance**: **NOT_RUN** (no live browser/extension runtime in sandbox). Load `automat-faceless-0.1.0-mx71o33a` without resetting storage and re-run import on the `SEC 02` Videos Gallery.
