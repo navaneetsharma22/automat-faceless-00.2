@@ -29,6 +29,13 @@ const selectedAssets = allSelectedAssets.slice(0, 3);
 
 function createTraversalHarness(options: {
   clipCount?: number;
+  clipIds?: string[];
+  selectedAssetIds?: string[];
+  viewportCardCount?: number;
+  scrollItemStride?: number;
+  delayedGalleryRenderReads?: number;
+  cardMediaPathForIndex?: (index: number, context: { restoreCount: number; snapshotReadCount: number }) => string;
+  recycleOnceEveryRestores?: number;
   replaceDocumentOnRestore?: boolean;
   mutateAfterFirstRestore?: boolean;
   changeFinalInventory?: boolean;
@@ -63,7 +70,10 @@ function createTraversalHarness(options: {
   obscureAfterScroll?: boolean;
   duplicateAfterScroll?: boolean;
 } = {}) {
-  const activeClipCount = options.clipCount ?? 3;
+  const resolvedClipIds = options.clipIds ?? allClips;
+  const resolvedAssetIds = options.selectedAssetIds ?? allSelectedAssets;
+  const activeClipCount = options.clipCount ?? (options.clipIds ? options.clipIds.length : 3);
+  const scrollStride = options.scrollItemStride ?? 5;
   const replaceDocumentOnRestore = options.replaceDocumentOnRestore ?? true;
   let now = 100;
   let documentId = "gallery-doc-1";
@@ -71,6 +81,10 @@ function createTraversalHarness(options: {
   let restoreCount = 0;
   let recycleTriggeredCount = 0;
   let totalOpenCalls = 0;
+  let snapshotReadCount = 0;
+  let maxMountedCardCount = 0;
+  const recycledForRestores = new Set<number>();
+  const windowReadCounts = new Map<string, number>();
   let removedForStop = false;
   let tabUrl = `https://flow.google.com/project/${projectId}`;
   const mediaOverrides = new Map<number, string>();
@@ -116,7 +130,9 @@ function createTraversalHarness(options: {
           ? 500
           : options.nonOverflowingTwoClips
             ? 800
-            : Math.max(1400, (activeClipCount - 1) * 375 + 500),
+            : options.viewportCardCount !== undefined
+              ? Math.max(0, Math.ceil(Math.max(0, activeClipCount - options.viewportCardCount) / scrollStride)) * 375 + 500
+              : Math.max(1400, (activeClipCount - 1) * 375 + 500),
       },
     });
     if (options.scrollDoesNotMove)
@@ -128,14 +144,31 @@ function createTraversalHarness(options: {
     const gallery = page.window.document.querySelector("flow-gallery")!;
     let lastRenderedTop = -1;
     let forceGalleryRerender = true;
-    const renderWindow = (top: number) => {
-      if (!forceGalleryRerender && top === lastRenderedTop)
+    const renderWindow = (top: number, countSnapshotRead = false) => {
+      const windowKey = `${galleryDocumentVersion}:${Math.floor(Math.max(0, top))}`;
+      const priorWindowReads = windowReadCounts.get(windowKey) ?? 0;
+      const currentWindowReads = countSnapshotRead ? priorWindowReads + 1 : priorWindowReads;
+      if (countSnapshotRead) windowReadCounts.set(windowKey, currentWindowReads);
+      const delayedPending =
+        options.delayedGalleryRenderReads !== undefined &&
+        priorWindowReads < options.delayedGalleryRenderReads;
+      if (!forceGalleryRerender && top === lastRenderedTop && options.delayedGalleryRenderReads === undefined)
         return [...gallery.querySelectorAll("flow-grid-tile-container")];
       forceGalleryRerender = false;
       lastRenderedTop = top;
-      const first = Math.min(activeClipCount - 1, Math.floor(Math.max(0, top) / 375));
-      const indices = options.nonOverflowingTwoClips ? [0, 1] : [first];
-      if (!options.nonOverflowingTwoClips && first < activeClipCount - 1) indices.push(first + 1);
+      const step = Math.floor(Math.max(0, top) / 375);
+      const indices = options.nonOverflowingTwoClips
+        ? [0, 1]
+        : options.viewportCardCount !== undefined
+          ? (() => {
+              const first = Math.min(Math.max(0, activeClipCount - options.viewportCardCount), step * scrollStride);
+              const count = Math.min(options.viewportCardCount, activeClipCount - first);
+              return Array.from({ length: count }, (_, offset) => first + offset);
+            })()
+          : (() => {
+              const first = Math.min(activeClipCount - 1, step);
+              return first < activeClipCount - 1 ? [first, first + 1] : [first];
+            })();
       if (options.duplicateAfterScroll && options.offscreenCardIndex !== undefined &&
         scrolledIntoViewIndices.has(options.offscreenCardIndex))
         indices.push(options.offscreenCardIndex);
@@ -143,28 +176,35 @@ function createTraversalHarness(options: {
       const filteredIndices = removedForStop ? indices.filter((index) => index < 3) : indices;
       const host = options.flowOrigin ? "flow.google.com" : "flow-content.google";
       gallery.innerHTML = filteredIndices.map((index) => {
-        const defaultPath = options.sharedPlaceholder
-          ? "media/placeholder"
-          : options.queryOnlyCollision && index < 2
-            ? "media/shared-render"
-            : `video/render-${options.ambiguousOwners && index < 2 ? 0 : index}`;
+        const defaultPath = options.cardMediaPathForIndex
+          ? options.cardMediaPathForIndex(index, { restoreCount, snapshotReadCount })
+          : options.sharedPlaceholder
+            ? "media/placeholder"
+            : options.queryOnlyCollision && index < 2
+              ? "media/shared-render"
+              : `video/render-${options.ambiguousOwners && index < 2 ? 0 : index}`;
         const query = options.queryOnlyCollision && index < 2
           ? `?signature=query-secret-${index}`
           : "";
-        const media = options.missingMedia
+        const media = options.missingMedia || delayedPending
           ? "<flow-video-tile></flow-video-tile>"
-          : `<flow-video-tile><video src="https://${host}/${mediaOverrides.get(index) ?? defaultPath}${query}"></video></flow-video-tile>`;
+          : defaultPath.startsWith("asb/") || defaultPath.includes("/asb/")
+            ? `<flow-video-tile><img src="https://${host}/${mediaOverrides.get(index) ?? defaultPath}${query}" alt="thumb" /></flow-video-tile>`
+            : `<flow-video-tile><video src="https://${host}/${mediaOverrides.get(index) ?? defaultPath}${query}"></video></flow-video-tile>`;
         const cardTitle = options.cardTitle ?? "Same title";
         return `<flow-grid-tile-container role="group" aria-label="${cardTitle}" data-test-index="${index}">${media}</flow-grid-tile-container>`;
       }).join("");
       const owners = [...gallery.querySelectorAll("flow-grid-tile-container")];
+      maxMountedCardCount = Math.max(maxMountedCardCount, owners.length);
+      const firstIndexInDom = filteredIndices[0] ?? 0;
       for (const owner of owners) {
         const index = Number(owner.getAttribute("data-test-index"));
         const left = (index % 3) * 240;
+        const row = Math.max(0, Math.floor((index - firstIndexInDom) / 3));
         Object.defineProperty(owner, "getBoundingClientRect", { value: () => {
           const offscreen = index === options.offscreenCardIndex && !scrolledIntoViewIndices.has(index);
-          const top = offscreen ? 900 : 100;
-          return { x: left, y: top, width: 200, height: 120, top, right: left + 200, bottom: top + 120, left, toJSON: () => ({}) };
+          const rectTop = offscreen ? 900 : 100 + row * 140;
+          return { x: left, y: rectTop, width: 200, height: 120, top: rectTop, right: left + 200, bottom: rectTop + 120, left, toJSON: () => ({}) };
         } });
         Object.defineProperty(owner, "scrollIntoView", { value: () => {
           scrollIntoViewIndices.push(index);
@@ -174,7 +214,7 @@ function createTraversalHarness(options: {
           renderWindow(project.scrollTop);
         } });
         owner.addEventListener("click", () => {
-          const clipId = allClips[Number(owner.getAttribute("data-test-index"))]!;
+          const clipId = resolvedClipIds[Number(owner.getAttribute("data-test-index"))]!;
           tabUrl = `https://flow.google.com/project/${projectId}/edit/${clipId}`;
           clickRoutes.push(tabUrl);
         });
@@ -299,13 +339,32 @@ function createTraversalHarness(options: {
               const input = args[0] as Record<string, unknown>;
               pageReads.push(String(input.action));
               if (input.action === "snapshot") {
-                const render = (dom.window as unknown as { __renderGalleryWindow: (top: number) => Element[] }).__renderGalleryWindow;
-                render(dom.window.document.querySelector("flow-project-page")!.scrollTop);
+                snapshotReadCount += 1;
+                const render = (dom.window as unknown as { __renderGalleryWindow: (top: number, countRead?: boolean) => Element[] }).__renderGalleryWindow;
+                render(dom.window.document.querySelector("flow-project-page")!.scrollTop, true);
               }
               if (input.action === "open") {
                 openResults.push({ input, boundDocument });
                 totalOpenCalls += 1;
+                if (
+                  options.removeCandidateAfterImportedCount !== undefined &&
+                  restoreCount >= options.removeCandidateAfterImportedCount &&
+                  !removedForStop
+                ) {
+                  removedForStop = true;
+                  (dom.window as unknown as { __invalidateGalleryWindow: () => void }).__invalidateGalleryWindow();
+                  (dom.window as unknown as { __renderGalleryWindow: (top: number) => Element[] }).__renderGalleryWindow(
+                    dom.window.document.querySelector("flow-project-page")!.scrollTop,
+                  );
+                }
+                const periodicRecycle =
+                  options.recycleOnceEveryRestores !== undefined &&
+                  restoreCount > 0 &&
+                  restoreCount % options.recycleOnceEveryRestores === 0 &&
+                  !recycledForRestores.has(restoreCount);
+                if (periodicRecycle) recycledForRestores.add(restoreCount);
                 const shouldRecycle =
+                  periodicRecycle ||
                   (options.recycleOwnerBeforeOpenOnce && totalOpenCalls === 2) ||
                   (options.alwaysRecycleOwnerBeforeOpenAfterCount !== undefined &&
                     restoreCount >= options.alwaysRecycleOwnerBeforeOpenAfterCount);
@@ -321,17 +380,6 @@ function createTraversalHarness(options: {
               }
               try {
                 let result = await pageReader!(input);
-                if (
-                  options.removeCandidateAfterImportedCount !== undefined &&
-                  restoreCount >= options.removeCandidateAfterImportedCount &&
-                  !removedForStop
-                ) {
-                  removedForStop = true;
-                  (dom.window as unknown as { __invalidateGalleryWindow: () => void }).__invalidateGalleryWindow();
-                  (dom.window as unknown as { __renderGalleryWindow: (top: number) => Element[] }).__renderGalleryWindow(
-                    dom.window.document.querySelector("flow-project-page")!.scrollTop,
-                  );
-                }
                 if (result && typeof result === "object" && "scroll" in result) {
                   const pageResult = result as { scroll: Record<string, unknown> };
                   if (options.missingScrollContainer && input.action === "snapshot")
@@ -359,14 +407,14 @@ function createTraversalHarness(options: {
                 throw error;
               }
             }
-            const clipIndex = allClips.findIndex((clip) => tabUrl.endsWith(clip));
+            const clipIndex = resolvedClipIds.findIndex((clip) => tabUrl.endsWith(clip));
             if (options.useRealDetailReader && (func === inspectCurrentFlowClipInPage || func === prepareFlowClipDownloadInPage)) {
               if (!cachedDetailDom || cachedDetailDom.url !== tabUrl) {
                 cachedDetailDom?.dom.window.close();
                 const title = options.cardTitle ?? "Same title";
                 const thumbUrl = options.detailThumbnailUrlForIndex
                   ? options.detailThumbnailUrlForIndex(clipIndex)
-                  : `https://storage.googleapis.com/flow-content.google/video/${allSelectedAssets[clipIndex]}_upsampled?Signature=detail-secret-${clipIndex}`;
+                  : `https://storage.googleapis.com/flow-content.google/video/${resolvedAssetIds[clipIndex]}_upsampled?Signature=detail-secret-${clipIndex}`;
                 const detailPageUrl = options.detailUrlOverride
                   ? options.detailUrlOverride(tabUrl)
                   : tabUrl;
@@ -412,14 +460,14 @@ function createTraversalHarness(options: {
                 detailDom.window.document
                   .querySelector('[role="menuitem"]')!
                   .addEventListener("click", () => { detailMenuClicks += 1; });
+                const detailAssetFn = detailDom.window.eval(`(${prepareFlowClipDownloadInPage.toString()})`) as (...a: unknown[]) => Promise<unknown>;
                 cachedDetailDom = {
                   url: tabUrl,
                   dom: detailDom,
                   metadataReader: detailDom.window.eval(`(${inspectCurrentFlowClipInPage.toString()})`) as () => Promise<unknown>,
                   assetReader: (async (...readerArgs: unknown[]) => {
                     detailAssetReadsForClip += 1;
-                    const fn = detailDom.window.eval(`(${prepareFlowClipDownloadInPage.toString()})`) as (...a: unknown[]) => Promise<unknown>;
-                    return fn(...readerArgs);
+                    return detailAssetFn(...readerArgs);
                   }) as (...readerArgs: unknown[]) => Promise<unknown>,
                 };
               }
@@ -432,11 +480,11 @@ function createTraversalHarness(options: {
             }
             if (func === inspectCurrentFlowClipInPage) {
               detailIdentityReads.push("metadata");
-              return [{ documentId: boundDocument, result: { projectId, clipId: allClips[clipIndex], title: "Same title", thumbnail: { available: true, width: 320, height: 180 } } }];
+              return [{ documentId: boundDocument, result: { projectId, clipId: resolvedClipIds[clipIndex], title: "Same title", thumbnail: { available: true, width: 320, height: 180 } } }];
             }
             if (func === prepareFlowClipDownloadInPage) {
               detailIdentityReads.push("selected_asset");
-              return [{ documentId: boundDocument, result: { status: "identity", assetId: allSelectedAssets[clipIndex] } }];
+              return [{ documentId: boundDocument, result: { status: "identity", assetId: resolvedAssetIds[clipIndex] } }];
             }
             return [];
           },
@@ -455,6 +503,7 @@ function createTraversalHarness(options: {
         manager, repositories, pageReads, openResults, clickRoutes, detailIdentityReads, scrollIntoViewIndices,
         getDetailMenuClicks: () => detailMenuClicks,
         getRecycleTriggeredCount: () => recycleTriggeredCount,
+        getMaxMountedCardCount: () => maxMountedCardCount,
         getDetailRevalidationAttempts: () => detailRevalidationAttempts,
         getGalleryRevalidationAttempts: () => galleryRevalidationAttempts,
         changeMedia(index: number, value: string) {
@@ -546,7 +595,7 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({ status: "completed", discovered: 3, imported: 0, alreadyPresent: 3, unresolved: 0, scanCompleteness: "complete" });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "completed", discovered: 3, imported: 0, alreadyPresent: 3, unresolved: 0, scanCompleteness: "complete" });
     expect(await repositories.listFlowClipImports()).toHaveLength(3);
     harness.dispose();
   }, 15_000);
@@ -561,7 +610,7 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress).toMatchObject({ status: "completed", discovered: 3, openAttempts: 3, imported: 3, alreadyPresent: 0, unresolved: 0, scanCompleteness: "complete" });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "completed", discovered: 3, openAttempts: 3, imported: 3, alreadyPresent: 0, unresolved: 0, scanCompleteness: "complete" });
     expect(scrollIntoViewIndices).toEqual([2]);
     expect(pageReads.filter((action) => action === "open")).toHaveLength(3);
     expect(clickRoutes).toHaveLength(3);
@@ -581,7 +630,7 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress).toMatchObject({ status: "incomplete", discovered: 3, openAttempts: 3, imported: 2, alreadyPresent: 0, unresolved: 1, scanCompleteness: "incomplete" });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "incomplete", discovered: 3, openAttempts: 3, imported: 2, alreadyPresent: 0, unresolved: 1, scanCompleteness: "incomplete" });
     expect(progress.unresolvedCards.at(-1)).toMatchObject({ reason: "native_card_obscured" });
     expect(progress.imported + progress.alreadyPresent + progress.unresolved).toBe(3);
     expect(progress.discovered - progress.imported - progress.alreadyPresent - progress.unresolved).toBe(0);
@@ -601,7 +650,7 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress).toMatchObject({ status: "incomplete", discovered: 3, openAttempts: 3, imported: 2, unresolved: 1, scanCompleteness: "incomplete" });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "incomplete", discovered: 3, openAttempts: 3, imported: 2, unresolved: 1, scanCompleteness: "incomplete" });
     expect(progress.unresolvedCards.at(-1)).toMatchObject({ reason: "native_card_reacquire_ambiguous" });
     expect(progress.imported + progress.alreadyPresent + progress.unresolved).toBe(3);
     expect(progress.discovered - progress.imported - progress.alreadyPresent - progress.unresolved).toBe(0);
@@ -621,7 +670,7 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress).toMatchObject({ status: "completed", discovered: 3, openAttempts: 3, imported: 3, alreadyPresent: 0, unresolved: 0, scanCompleteness: "complete" });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "completed", discovered: 3, openAttempts: 3, imported: 3, alreadyPresent: 0, unresolved: 0, scanCompleteness: "complete" });
     expect(getDetailRevalidationAttempts()).toBeGreaterThan(2);
     expect(pageReads.filter((action) => action === "open")).toHaveLength(3);
     expect(clickRoutes).toHaveLength(3);
@@ -662,12 +711,12 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress).toMatchObject({
-      status: "incomplete", discovered: 3, imported: 0, alreadyPresent: 1,
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "incomplete", discovered: 2, imported: 0, alreadyPresent: 1,
       unresolved: 0, openAttempts: 1, reason: "gallery_restore_failed",
       connectionFailure: { state: "temporarily-unreachable", stage: "handshake", reason: "connector_not_ready" },
     });
-    expect(progress.discovered - progress.imported - progress.alreadyPresent - progress.unresolved).toBe(2);
+    expect(progress.discovered - progress.imported - progress.alreadyPresent - progress.unresolved).toBe(1);
     expect(pageReads.filter((action) => action === "open")).toHaveLength(1);
     harness.dispose();
   }, 15_000);
@@ -683,12 +732,12 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress).toMatchObject({
-      status: "incomplete", discovered: 3, imported: 0, alreadyPresent: 1,
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "incomplete", discovered: 2, imported: 0, alreadyPresent: 1,
       unresolved: 0, openAttempts: 1, reason: "navigation_changed",
       connectionFailure: { state: "verified", stage: "target_validation", reason: "project_mismatch" },
     });
-    expect(progress.discovered - progress.imported - progress.alreadyPresent - progress.unresolved).toBe(2);
+    expect(progress.discovered - progress.imported - progress.alreadyPresent - progress.unresolved).toBe(1);
     expect(pageReads.filter((action) => action === "open")).toHaveLength(1);
     harness.dispose();
   }, 15_000);
@@ -703,7 +752,7 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "incomplete", discovered: 3, openAttempts: 1, imported: 0, alreadyPresent: 0, unresolved: 1, scanCompleteness: "incomplete" });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "incomplete", discovered: 2, openAttempts: 1, imported: 0, alreadyPresent: 0, unresolved: 1, scanCompleteness: "incomplete" });
     expect(progress.unresolvedCards[0]).toMatchObject({
       reason: "detail_connection_unavailable",
       connectionFailure: {
@@ -714,7 +763,7 @@ describe("Flow Gallery traversal production integration", () => {
       },
     });
     expect(progress.imported + progress.alreadyPresent + progress.unresolved).toBe(1);
-    expect(progress.discovered - progress.imported - progress.alreadyPresent - progress.unresolved).toBe(2);
+    expect(progress.discovered - progress.imported - progress.alreadyPresent - progress.unresolved).toBe(1);
     expect(pageReads.filter((action) => action === "open")).toHaveLength(1);
     expect(detailIdentityReads).toEqual([]);
     expect(await repositories.listFlowClipImports()).toHaveLength(0);
@@ -731,7 +780,7 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress).toMatchObject({ status: "incomplete", openAttempts: 1, imported: 0, unresolved: 1 });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "incomplete", openAttempts: 1, imported: 0, unresolved: 1 });
     expect(progress.unresolvedCards[0]?.connectionFailure).toMatchObject({
       phase: "after_identity_read",
       state: "temporarily-unreachable",
@@ -761,7 +810,7 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({ status: "cancelled", discovered: 3, openAttempts: 1, imported: 1, unresolved: 0, scanCompleteness: "incomplete" });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "cancelled", discovered: 2, openAttempts: 1, imported: 1, unresolved: 0, scanCompleteness: "incomplete" });
     expect(await repositories.listFlowClipImports()).toHaveLength(1);
     harness.dispose();
   });
@@ -775,10 +824,10 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({
-      status: "incomplete", discovered: 3, openAttempts: 1, imported: 1,
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "incomplete", discovered: 2, openAttempts: 1, imported: 1,
       unresolved: 0, scanCompleteness: "incomplete", stopStage: "next_candidate_lookup",
-      pendingCandidates: 2,
+      pendingCandidates: 1,
     });
     expect(await repositories.listFlowClipImports()).toHaveLength(1);
     harness.dispose();
@@ -800,11 +849,11 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({
-      status: "incomplete", discovered: 3, imported: 3, unresolved: 0,
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "incomplete", discovered: 4, imported: 3, unresolved: 0,
       scanCompleteness: "incomplete", reason: "coverage_unproven",
-      stopStage: "final_coverage_validation", stopReason: "inventory_key_missing",
-      pendingCandidates: 0, lastCompletedStage: "next_candidate_lookup",
+      stopStage: "next_candidate_lookup", stopReason: "identity_deduplication_unavailable",
+      pendingCandidates: 1, lastCompletedStage: "next_candidate_lookup",
     });
     expect(await repositories.listFlowClipImports()).toHaveLength(3);
     harness.dispose();
@@ -819,7 +868,7 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({ status: "incomplete", discovered: 2, imported: 0, unresolved: 2, scanCompleteness: "incomplete", reason: "ambiguous_identity" });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "incomplete", discovered: 2, imported: 0, unresolved: 2, scanCompleteness: "incomplete", reason: "ambiguous_identity" });
     expect(pageReads.filter((action) => action === "open")).toHaveLength(0);
     expect(JSON.stringify(progress)).not.toContain("query-secret");
     expect(await repositories.listFlowClipImports()).toHaveLength(0);
@@ -836,7 +885,7 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
     const openIndex = pageReads.indexOf("open");
-    expect(progress).toMatchObject({ status: "completed", scope: "one_card_check", discovered: 1, openAttempts: 1, imported: 1, unresolved: 0, reason: "one_card_check_complete" });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "completed", scope: "one_card_check", discovered: 1, openAttempts: 1, imported: 1, unresolved: 0, reason: "one_card_check_complete" });
     expect(pageReads.slice(0, openIndex)).toEqual(["start", "start", "snapshot"]);
     expect(await repositories.listFlowClipImports()).toHaveLength(1);
     harness.dispose();
@@ -851,7 +900,7 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({ status: "incomplete", discovered: 2, unresolved: 2, reason: "identity_deduplication_unavailable" });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "incomplete", discovered: 2, unresolved: 2, reason: "identity_deduplication_unavailable" });
     expect(progress.unresolvedCards.map((card) => card.reason)).toEqual(["native_media_path_unusable", "native_media_path_unusable"]);
     expect(pageReads.filter((action) => action === "open")).toHaveLength(0);
     harness.dispose();
@@ -866,7 +915,7 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({ status: "incomplete", discovered: 2, unresolved: 2 });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "incomplete", discovered: 2, unresolved: 2 });
     expect(progress.unresolvedCards.every((card) => card.reason === "native_media_absent")).toBe(true);
     expect(pageReads.filter((action) => action === "open")).toHaveLength(0);
     harness.dispose();
@@ -897,7 +946,7 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({
+    expect(progress, JSON.stringify(progress)).toMatchObject({
       status: "completed", discovered: 2, imported: 0, alreadyPresent: 2, unresolved: 0,
       scanCompleteness: "complete",
     });
@@ -933,7 +982,7 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress).toMatchObject({
+    expect(progress, JSON.stringify(progress)).toMatchObject({
       status: "incomplete", discovered: 2, imported: 0, alreadyPresent: 0, unresolved: 0,
       reason: "coverage_unproven", stopStage: "initial_inventory", stopReason: "scroll_container_missing",
       pendingCandidates: 2,
@@ -976,7 +1025,7 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({
+    expect(progress, JSON.stringify(progress)).toMatchObject({
       status: "completed", discovered: 2, imported: 0, alreadyPresent: 2, unresolved: 0,
       scanCompleteness: "complete",
     });
@@ -1007,7 +1056,7 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress).toMatchObject({
+    expect(progress, JSON.stringify(progress)).toMatchObject({
       status: "completed", discovered: 2, imported: 2, alreadyPresent: 0,
       unresolved: 0,
     });
@@ -1025,7 +1074,7 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({ status: "completed", imported: 0, alreadyPresent: 2, unresolved: 0 });
+    expect(progress, JSON.stringify(progress)).toMatchObject({ status: "completed", imported: 0, alreadyPresent: 2, unresolved: 0 });
     expect(await repositories.listFlowClipImports()).toHaveLength(2);
     expect(getDetailMenuClicks()).toBe(0);
     harness.dispose();
@@ -1048,7 +1097,7 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress).toMatchObject({
+    expect(progress, JSON.stringify(progress)).toMatchObject({
       status: "incomplete", discovered: 2, imported: 0, alreadyPresent: 0, unresolved: 1,
       stopStage: "next_candidate_lookup", stopReason: "detail_route_identity_mismatch",
     });
@@ -1075,7 +1124,7 @@ describe("Flow Gallery traversal production integration", () => {
       progress = await manager.getProjectVideoImport();
     }
 
-    expect(progress).toMatchObject({
+    expect(progress, JSON.stringify(progress)).toMatchObject({
       status: "incomplete", discovered: 2, imported: 0, alreadyPresent: 0, unresolved: 1,
       stopStage: "next_candidate_lookup", stopReason: expectedReason, pendingCandidates: 1,
     });
@@ -1139,7 +1188,7 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({
+    expect(progress, JSON.stringify(progress)).toMatchObject({
       status: "completed",
       discovered: 5,
       imported: 0,
@@ -1172,11 +1221,11 @@ describe("Flow Gallery traversal production integration", () => {
     }
     expect(staleProgress).toMatchObject({
       status: "incomplete",
-      discovered: 5,
+      discovered: 4,
       imported: 3,
       alreadyPresent: 0,
       unresolved: 0,
-      pendingCandidates: 2,
+      pendingCandidates: 1,
       stopStage: "next_candidate_lookup",
       stopReason: "native_binding_owner_detached",
       staleReason: "owner_detached_or_recycled",
@@ -1204,11 +1253,11 @@ describe("Flow Gallery traversal production integration", () => {
     }
     expect(missingProgress).toMatchObject({
       status: "incomplete",
-      discovered: 5,
+      discovered: 4,
       imported: 3,
       alreadyPresent: 0,
       unresolved: 0,
-      pendingCandidates: 2,
+      pendingCandidates: 1,
       stopStage: "next_candidate_lookup",
       stopReason: "native_card_reacquire_missing",
       staleReason: "candidate_not_reacquired",
@@ -1217,4 +1266,99 @@ describe("Flow Gallery traversal production integration", () => {
     expect(missingSetup.getDetailMenuClicks()).toBe(0);
     missingHarness.dispose();
   }, 15_000);
+
+  it("traverses 50 virtualized same-title clips with 8-card DOM windows, recycling, delayed hydration, ASB rotation, and duplicate-free reimport", async () => {
+    const fiftyClips = Array.from(
+      { length: 50 },
+      (_, index) => `00000000-0000-4000-8000-${(index + 1).toString(16).padStart(12, "0")}`,
+    );
+    const fiftyAssets = Array.from(
+      { length: 50 },
+      (_, index) => `11111111-0000-4000-8000-${(index + 1).toString(16).padStart(12, "0")}`,
+    );
+    const harness = createTraversalHarness({
+      clipCount: 50,
+      clipIds: fiftyClips,
+      selectedAssetIds: fiftyAssets,
+      viewportCardCount: 8,
+      scrollItemStride: 5,
+      flowOrigin: true,
+      replaceDocumentOnRestore: true,
+      delayedGalleryRenderReads: 1,
+      recycleOnceEveryRestores: 7,
+      useRealDetailReader: true,
+      cardTitle: "White serpent gliding in swamp",
+      cardMediaPathForIndex: (index, { restoreCount }) => {
+        const epoch = Math.floor(restoreCount / 10);
+        return restoreCount % 2 === 0
+          ? `u/0/asb/opaque-preview-${index}-e${epoch}=s512`
+          : `asb/opaque-preview-${index}-e${epoch}=s1600-rw`;
+      },
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/detail-preview-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${fiftyAssets[index]}`,
+      detailVideoReadyAfterReads: 1,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const {
+      manager,
+      repositories,
+      clickRoutes,
+      getDetailMenuClicks,
+      getRecycleTriggeredCount,
+      getMaxMountedCardCount,
+    } = await harness.setup();
+
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 20_000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "completed",
+      discovered: 50,
+      imported: 50,
+      alreadyPresent: 0,
+      unresolved: 0,
+      pendingCandidates: 0,
+      scanCompleteness: "complete",
+    });
+    expect(getMaxMountedCardCount()).toBeGreaterThanOrEqual(8);
+    expect(getMaxMountedCardCount()).toBeLessThanOrEqual(10);
+    expect(getRecycleTriggeredCount()).toBeGreaterThanOrEqual(5);
+    expect(getDetailMenuClicks()).toBe(0);
+    expect(new Set(clickRoutes).size).toBe(50);
+
+    const rows = await repositories.listFlowClipImports();
+    expect(rows).toHaveLength(50);
+    expect(rows.map((row) => [row.clipId, row.sourceVideoId, row.sourceVideoIdentitySource])).toEqual(
+      fiftyClips.map((clipId, index) => [clipId, fiftyAssets[index], "detail_video_src"]),
+    );
+
+    const clicksAfterFirstPass = clickRoutes.length;
+    expect(clicksAfterFirstPass).toBeGreaterThanOrEqual(50);
+    expect(clicksAfterFirstPass).toBeLessThanOrEqual(65);
+    await manager.startProjectVideoImport();
+    progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 20_000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "completed",
+      discovered: 50,
+      imported: 0,
+      alreadyPresent: 50,
+      unresolved: 0,
+      pendingCandidates: 0,
+      scanCompleteness: "complete",
+    });
+    expect(await repositories.listFlowClipImports()).toHaveLength(50);
+    const pass2Clicks = clickRoutes.length - clicksAfterFirstPass;
+    expect(pass2Clicks).toBeGreaterThanOrEqual(50);
+    expect(pass2Clicks).toBeLessThanOrEqual(65);
+    expect(getDetailMenuClicks()).toBe(0);
+    harness.dispose();
+  }, 90_000);
 });

@@ -1048,6 +1048,7 @@ export function createFlowDownloadDiagnosticManager(
     if (started.cardsCapped) return "bound_reached";
     const observed = new Set<string>();
     let page = await importPageResult(job, target.binding, "snapshot");
+    let mediaAbsentWaits = 0;
     for (let step = 0; step <= FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS; step += 1) {
       if (job.cancelRequested) return "cancelled";
       if (page.projectId !== job.progress.projectId) return "project_mismatch";
@@ -1056,6 +1057,17 @@ export function createFlowDownloadDiagnosticManager(
         await sleepForImport(200);
         page = await importPageResult(job, target.binding, "snapshot");
         if (page.status !== "ready") return page.reason ?? "final_gallery_snapshot_unavailable";
+        continue;
+      }
+      if (
+        page.cards.some((card) => !card.assetId && card.traversalEvidenceStatus === "media_absent") &&
+        mediaAbsentWaits < 3
+      ) {
+        mediaAbsentWaits += 1;
+        await sleepForImport(150);
+        page = await importPageResult(job, target.binding, "snapshot");
+        if (page.status !== "ready") return page.reason ?? "final_gallery_snapshot_unavailable";
+        step -= 1;
         continue;
       }
       if (page.cardsCapped) return "bound_reached";
@@ -1096,6 +1108,7 @@ export function createFlowDownloadDiagnosticManager(
       if (!moved.scroll.containerFound) return "scroll_container_missing";
       if (!moved.scroll.moved) return "scroll_did_not_move";
       await sleepForImport(150);
+      mediaAbsentWaits = 0;
       page = await importPageResult(job, target.binding, "snapshot");
       if (page.status !== "ready") return page.reason ?? "final_gallery_snapshot_unavailable";
       if (page.projectId !== job.progress.projectId) return "project_mismatch";
@@ -2302,286 +2315,624 @@ export function createFlowDownloadDiagnosticManager(
       }
     };
     try {
+      const processedPermanentKeys = new Set<string>();
+      const processedAssetIds = new Set<string>();
+      const processedClipIds = new Set<string>();
+      const processedFingerprints = new Set<string>();
+      job.processedPermanentKeys = processedPermanentKeys;
+      let startedProcessingCandidates = false;
+
+      const cardEvidenceFailure = (status: FlowProjectVideoCard["traversalEvidenceStatus"]) => {
+        switch (status) {
+          case "media_absent": return "native_media_absent";
+          case "host_scheme_rejected": return "native_media_host_scheme_rejected";
+          case "path_unusable": return "native_media_path_unusable";
+          case "digest_failed": return "native_media_digest_failed";
+          default: return "native_media_evidence_unavailable";
+        }
+      };
+
+      const readSettledWindowPage = async (
+        binding: NonNullable<Awaited<ReturnType<typeof verifySelectedFlowTarget>>["binding"]>,
+        expectCards = false,
+      ): Promise<FlowProjectVideosPageResult> => {
+        let page = await importPageResult(job, binding, "snapshot");
+        if (page.status === "blocked")
+          throw new Error(`flow_project_video_import_${page.reason ?? "gallery_unavailable"}`);
+        let mediaAbsentWaits = 0;
+        for (let settle = 0; settle < 8 && !job.cancelRequested; settle += 1) {
+          if (page.projectId !== job.progress.projectId)
+            throw new Error("flow_project_video_import_project_mismatch");
+          const hasAbsentMedia =
+            !job.oneCardCheck &&
+            page.cards.some((card) => !card.assetId && card.traversalEvidenceStatus === "media_absent");
+          const needsWait =
+            page.scroll.containerFound &&
+            (page.scroll.busy ||
+              (page.cards.length === 0 && (expectCards || processedPermanentKeys.size > 0) && !page.scroll.atBottom) ||
+              (hasAbsentMedia && mediaAbsentWaits < 3));
+          if (!needsWait) break;
+          if (hasAbsentMedia && !page.scroll.busy) mediaAbsentWaits += 1;
+          await sleepForImport(150);
+          const nextBinding = await verifyImportTarget(job);
+          page = await importPageResult(job, nextBinding.binding, "snapshot");
+          if (page.status === "blocked")
+            throw new Error(`flow_project_video_import_${page.reason ?? "gallery_unavailable"}`);
+        }
+        return page;
+      };
+
+      const unresolvedFingerprints = new Set<string>();
+      const unresolvedCardObjects = new WeakSet<FlowProjectVideoCard>();
+      const markUnresolvedCard = (
+        card: FlowProjectVideoCard,
+        reason: string,
+        candidateKey?: string,
+        connectionFailure?: FlowProjectVideoConnectionFailure,
+      ) => {
+        addProjectVideoUnresolved(job, card, reason, candidateKey, connectionFailure);
+        unresolvedCardObjects.add(card);
+        if (card.observationFingerprint)
+          unresolvedFingerprints.add(card.observationFingerprint);
+      };
+
+      const isCardHandledInRun = (card: FlowProjectVideoCard) =>
+        Boolean(
+          unresolvedCardObjects.has(card) ||
+          (card.assetId && (processedAssetIds.has(card.assetId) || job.unresolvedKeys.has(`asset:${card.assetId}`))) ||
+          (card.routeStatus === "unique" && card.detailRoute && (processedClipIds.has(card.detailRoute.clipId) || job.unresolvedKeys.has(`clip:${card.detailRoute.clipId}`))) ||
+          (card.nativeCardToken && job.unresolvedKeys.has(`owner:${card.nativeCardToken}`)) ||
+          (!card.assetId && card.observationFingerprint && (
+            processedFingerprints.has(card.observationFingerprint) ||
+            unresolvedFingerprints.has(card.observationFingerprint) ||
+            job.unresolvedKeys.has(`fingerprint:${card.observationFingerprint}`)
+          )),
+        );
+
+      const syncDiscoveredCount = (currentWindowCards: FlowProjectVideoCard[], slotFloor = 0) => {
+        const activePendingCards = currentWindowCards.filter(
+          (card, index) => index >= slotFloor && !isCardHandledInRun(card),
+        );
+        job.discoveredKeys.clear();
+        for (const key of processedPermanentKeys) job.discoveredKeys.add(key);
+        for (const key of job.unresolvedKeys) job.discoveredKeys.add(key);
+        for (const card of activePendingCards) {
+          if (card.assetId)
+            job.discoveredKeys.add(`asset:${card.assetId}`);
+          else if (card.routeStatus === "unique" && card.detailRoute)
+            job.discoveredKeys.add(`clip:${card.detailRoute.clipId}`);
+          else if (card.observationFingerprint)
+            job.discoveredKeys.add(`fingerprint:${card.observationFingerprint}`);
+        }
+        const total = Math.min(
+          FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS,
+          Math.max(job.discoveredKeys.size, processedPermanentKeys.size + job.unresolvedKeys.size + activePendingCards.length),
+        );
+        job.progress = {
+          ...job.progress,
+          discovered: total,
+          pendingCandidates: Math.max(0, total - job.progress.imported - job.progress.alreadyPresent - job.progress.unresolved),
+        };
+      };
+
+      const validateWindowCards = (
+        cards: FlowProjectVideoCard[],
+        stageOnFailure: RunStage,
+      ): "ambiguous_identity" | "identity_deduplication_unavailable" | undefined => {
+        const assetCounts = new Map<string, number>();
+        const fpCounts = new Map<string, number>();
+        for (const card of cards) {
+          if (card.assetId) assetCounts.set(card.assetId, (assetCounts.get(card.assetId) ?? 0) + 1);
+          if (!card.assetId && card.observationFingerprint)
+            fpCounts.set(card.observationFingerprint, (fpCounts.get(card.observationFingerprint) ?? 0) + 1);
+        }
+        let unavailable = false;
+        let ambiguous = false;
+        for (const [index, card] of cards.entries()) {
+          if (card.assetId && (assetCounts.get(card.assetId) ?? 0) > 1) {
+            ambiguous = true;
+            markUnresolvedCard(card, "asset_identity_ambiguous", `ambiguous:asset:${card.assetId}:${index}`);
+          } else if (!card.assetId && card.observationFingerprint && (fpCounts.get(card.observationFingerprint) ?? 0) > 1) {
+            ambiguous = true;
+            markUnresolvedCard(card, "native_traversal_ambiguous", `ambiguous:fp:${card.observationFingerprint}:${index}`);
+          } else if (!card.assetId && !card.observationFingerprint) {
+            unavailable = true;
+            if (stageOnFailure === "initial_inventory")
+              markUnresolvedCard(card, cardEvidenceFailure(card.traversalEvidenceStatus));
+          }
+        }
+        if (ambiguous) {
+          stopAtStage(stageOnFailure, "ambiguous_identity");
+          return "ambiguous_identity";
+        }
+        if (unavailable) {
+          stopAtStage(stageOnFailure, "identity_deduplication_unavailable");
+          return "identity_deduplication_unavailable";
+        }
+        return undefined;
+      };
+
       let target = await verifyImportTarget(job);
       const started = await importPageResult(job, target.binding, "start");
       if (started.status !== "ready" || started.projectId !== job.progress.projectId)
         throw new Error(`flow_project_video_import_${started.reason ?? "gallery_unavailable"}`);
-      let previousBoundary = "";
-      let stableBoundaryReads = 0;
-      let initialInventoryScrollStopped = false;
-      let lastInitialInventoryBusy = false;
-      for (let step = 0; step <= FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS; step += 1) {
-        if (job.cancelRequested) throw new Error("flow_project_video_import_cancelled");
+
+      if (job.oneCardCheck) {
         target = await verifyImportTarget(job);
-        const page = await importPageResult(job, target.binding, "snapshot");
-        if (page.status === "blocked")
-          throw new Error(
-            `flow_project_video_import_${page.reason ?? "gallery_unavailable"}`,
-          );
+        const page = await readSettledWindowPage(target.binding);
         const traversal = mergeProjectVideoSnapshot(job, page);
-        if (job.oneCardCheck) {
-          completeStage("initial_inventory");
-          if (traversal.traversalUnavailable)
-            stopReason = "identity_deduplication_unavailable";
-          else if (traversal.traversalAmbiguous)
-            stopReason = "ambiguous_identity";
-          else if (job.progress.discovered > 0)
-            stopReason = "one_card_check_complete";
-          else
-            stopReason = "coverage_unproven";
-          break;
-        }
-        if (traversal.traversalUnavailable) {
-          stopAtStage("initial_inventory", "identity_deduplication_unavailable");
+        completeStage("initial_inventory");
+        if (traversal.traversalUnavailable)
           stopReason = "identity_deduplication_unavailable";
-          break;
-        }
-        if (traversal.traversalAmbiguous) {
-          stopAtStage("initial_inventory", "ambiguous_identity");
+        else if (traversal.traversalAmbiguous)
           stopReason = "ambiguous_identity";
-          break;
-        }
-        if (page.cardsCapped || job.progress.discovered >= FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS) {
-          stopAtStage("initial_inventory", "bound_reached");
-          stopReason = "bound_reached";
-          break;
-        }
-        lastInitialInventoryBusy = page.scroll.busy;
-        if (page.scroll.busy) {
-          stableBoundaryReads = 0;
-          await sleepForImport(200);
-          continue;
-        }
-        if (!page.scroll.containerFound) {
-          initialInventoryScrollStopped = true;
-          stopAtStage("initial_inventory", "scroll_container_missing");
+        else if (job.progress.discovered > 0)
+          stopReason = "one_card_check_complete";
+        else
           stopReason = "coverage_unproven";
-          break;
-        }
-        if (page.scroll.atBottom) {
-          const boundary = `${page.scroll.top}:${page.scroll.max}:${job.progress.discovered}`;
-          if (boundary === previousBoundary) stableBoundaryReads += 1;
-          else stableBoundaryReads = 1;
-          previousBoundary = boundary;
-          if (stableBoundaryReads >= FLOW_PROJECT_VIDEO_IMPORT_BOUNDARY_READS) {
-            scanComplete = true;
-            completeStage("initial_inventory");
-            break;
-          }
-          await sleepForImport(250);
-          continue;
-        }
-        stableBoundaryReads = 0;
-        if (step === FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS) {
-          stopAtStage("initial_inventory", "scroll_bound_reached");
-          stopReason = "bound_reached";
-          break;
-        }
-        const scrolled = await importPageResult(job, target.binding, "scroll");
-        if (scrolled.status !== "ready") {
-          initialInventoryScrollStopped = true;
-          stopAtStage("initial_inventory", "scroll_unavailable");
-          stopReason = "coverage_unproven";
-          break;
-        }
-        if (!scrolled.scroll.moved) {
-          initialInventoryScrollStopped = true;
-          stopAtStage("initial_inventory", "scroll_did_not_move");
-          stopReason = "coverage_unproven";
-          break;
-        }
-        await sleepForImport(200);
-      }
 
-      if (!job.oneCardCheck && !scanComplete && !job.progress.stopStage) {
-        stopAtStage(
-          "initial_inventory",
-          lastInitialInventoryBusy ? "scroll_busy" : "scroll_bound_reached",
-        );
-        stopReason = lastInitialInventoryBusy ? "coverage_unproven" : "bound_reached";
-      }
-
-      const skipCandidateProcessing =
-        initialInventoryScrollStopped ||
-        stopReason === "ambiguous_identity" ||
-        stopReason === "identity_deduplication_unavailable";
-      const candidates = skipCandidateProcessing ? [] : [...job.candidates.values()];
-      activeStage = "next_candidate_lookup";
-      for (const card of candidates) {
-        if (job.cancelRequested) throw new Error("flow_project_video_import_cancelled");
-        target = await verifyImportTarget(job);
-        let resolved: Awaited<ReturnType<typeof resolveProjectVideoCandidate>>;
-        try {
-          resolved = await resolveProjectVideoCandidate(job, target.binding, card);
-        } catch (error) {
-          if (error instanceof Error && error.message.includes("identity_ambiguous"))
-            throw error;
-          const code = error instanceof Error ? error.message : "";
-          const mapped = nativeCandidateFailureReason(code);
-          const reason = code.includes("identity_mismatch")
-            ? "detail_asset_identity_mismatch"
-            : code.includes("navigation_changed")
-              ? "navigation_changed"
-              : code.includes("document_changed")
-                ? "detail_document_changed"
-                : mapped !== "detail_stage_unclassified"
-                  ? mapped
-                  : code.includes("selected_asset")
-                    ? "detail_selected_asset_missing"
-                    : "detail_stage_unclassified";
-          addProjectVideoUnresolved(job, card, reason);
-          completeStage("next_candidate_lookup");
-          if (reason === "navigation_changed") throw error;
-          continue;
-        }
-        const saved = await dependencies.repositories.upsertFlowClipImport({
-          ...resolved.clip,
-          title: sanitizeFlowProjectVideoTitle(resolved.clip.title),
-        });
-        job.progress = {
-          ...job.progress,
-          imported: Math.min(
-            FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS,
-            job.progress.imported + (saved.reimported ? 0 : 1),
-          ),
-          alreadyPresent: Math.min(
-            FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS,
-            job.progress.alreadyPresent + (saved.reimported ? 1 : 0),
-          ),
-        };
-        completeStage("next_candidate_lookup");
-        recordRestorationWarning(resolved.restorationWarning);
-        if (resolved.restorationWarning) break;
-      }
-      if (job.oneCardNativeCandidate)
-        job.nativeCandidates.set("one-card-current-owner", job.oneCardNativeCandidate);
-      // The map is run progress only. Select one descriptor at a time; each
-      // resolver performs a fresh Gallery discovery and produces a new owner
-      // binding immediately before its click.
-      while (
-        !skipCandidateProcessing &&
-        job.nativeCandidates.size > 0
-      ) {
-        const [candidateKey, candidate] = job.nativeCandidates.entries().next().value!;
-        if (job.cancelRequested)
-          throw new Error("flow_project_video_import_cancelled");
-        let resolved: Awaited<ReturnType<typeof resolveNativeNavigationCandidate>>;
-        try {
-          resolved = await resolveNativeNavigationCandidate(job, candidate);
-        } catch (error) {
-          const code = error instanceof Error ? error.message : "";
-          if (code.includes("cancelled") || code.includes("navigation_changed"))
-            throw error;
-          if (code.includes("native_traversal_ambiguous")) {
-            stopAtStage("next_candidate_lookup", "native_traversal_ambiguous");
-            addProjectVideoUnresolved(
-              job,
-              candidate.card,
-              "native_card_reacquire_ambiguous",
-            );
-            terminal = "incomplete";
-            scanComplete = false;
-            stopReason = "coverage_unproven";
-            break;
+        const skipCandidateProcessing =
+          stopReason === "ambiguous_identity" ||
+          stopReason === "identity_deduplication_unavailable";
+        const candidates = skipCandidateProcessing ? [] : [...job.candidates.values()];
+        activeStage = "next_candidate_lookup";
+        for (const card of candidates) {
+          if (job.cancelRequested) throw new Error("flow_project_video_import_cancelled");
+          target = await verifyImportTarget(job);
+          let resolved: Awaited<ReturnType<typeof resolveProjectVideoCandidate>>;
+          try {
+            resolved = await resolveProjectVideoCandidate(job, target.binding, card);
+          } catch (error) {
+            if (error instanceof Error && error.message.includes("identity_ambiguous"))
+              throw error;
+            const code = error instanceof Error ? error.message : "";
+            const mapped = nativeCandidateFailureReason(code);
+            const reason = code.includes("identity_mismatch")
+              ? "detail_asset_identity_mismatch"
+              : code.includes("navigation_changed")
+                ? "navigation_changed"
+                : code.includes("document_changed")
+                  ? "detail_document_changed"
+                  : mapped !== "detail_stage_unclassified"
+                    ? mapped
+                    : code.includes("selected_asset")
+                      ? "detail_selected_asset_missing"
+                      : "detail_stage_unclassified";
+            addProjectVideoUnresolved(job, card, reason);
+            completeStage("next_candidate_lookup");
+            if (reason === "navigation_changed") throw error;
+            continue;
           }
-          if (error instanceof FlowProjectVideoNativeStaleError) {
-            const staleStopCodes: Record<FlowProjectVideosStaleReason, string> = {
-              candidate_not_reacquired: "native_card_reacquire_missing",
-              token_missing_or_obsolete: "native_binding_token_obsolete",
-              owner_detached_or_recycled: "native_binding_owner_detached",
-              registry_generation_changed: "native_binding_generation_changed",
-              observation_changed: "native_binding_observation_changed",
-            };
-            stopAtStage(
-              "next_candidate_lookup",
-              staleStopCodes[error.staleReason],
-              error.staleReason,
-            );
-            terminal = "incomplete";
-            scanComplete = false;
-            stopReason = "coverage_unproven";
-            break;
-          }
-          if (code.includes("native_binding_stale")) {
-            stopAtStage(
-              "next_candidate_lookup",
-              "native_binding_token_obsolete",
-              "token_missing_or_obsolete",
-            );
-            terminal = "incomplete";
-            scanComplete = false;
-            stopReason = "coverage_unproven";
-            break;
-          }
-          if (code.includes("native_binding_document_changed")) {
-            stopAtStage("next_candidate_lookup", "native_binding_document_changed");
-            terminal = "incomplete";
-            scanComplete = false;
-            stopReason = "coverage_unproven";
-            break;
-          }
-          addProjectVideoUnresolved(
-            job,
-            candidate.card,
-            nativeCandidateFailureReason(code),
-            undefined,
-            error instanceof FlowProjectVideoConnectionError
-              ? {
-                  ...error.connectionFailure,
-                  phase: error.connectionFailure.phase ?? "before_identity_read",
-                }
-              : undefined,
-          );
-          stopAtStage(
-            "next_candidate_lookup",
-            error instanceof FlowProjectVideoConnectionError
-              ? error.connectionFailure.reason
-              : nativeCandidateFailureReason(code),
-          );
-          terminal = "incomplete";
-          scanComplete = false;
-          stopReason = "coverage_unproven";
-          break;
-        }
-        let saved: Awaited<ReturnType<typeof dependencies.repositories.upsertFlowClipImport>>;
-        try {
-          saved = await dependencies.repositories.upsertFlowClipImport({
+          const saved = await dependencies.repositories.upsertFlowClipImport({
             ...resolved.clip,
             title: sanitizeFlowProjectVideoTitle(resolved.clip.title),
           });
-        } catch {
-          stopAtStage("next_candidate_lookup", "row_persistence_failed");
-          addProjectVideoUnresolved(job, candidate.card, "row_persistence_failed");
-          terminal = "incomplete";
-          scanComplete = false;
-          stopReason = "coverage_unproven";
-          break;
+          job.progress = {
+            ...job.progress,
+            imported: Math.min(
+              FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS,
+              job.progress.imported + (saved.reimported ? 0 : 1),
+            ),
+            alreadyPresent: Math.min(
+              FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS,
+              job.progress.alreadyPresent + (saved.reimported ? 1 : 0),
+            ),
+          };
+          completeStage("next_candidate_lookup");
+          recordRestorationWarning(resolved.restorationWarning);
+          if (resolved.restorationWarning) break;
         }
-        job.nativeCandidates.delete(candidateKey);
-        const routeOnlyResolved =
-          resolved.clip.detailIdentityEvidence === "route_only_preview";
-        job.progress = {
-          ...job.progress,
-          imported: Math.min(
-            FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS,
-            job.progress.imported + (saved.reimported ? 0 : 1),
-          ),
-          alreadyPresent: Math.min(
-            FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS,
-            job.progress.alreadyPresent + (saved.reimported ? 1 : 0),
-          ),
-          ...(routeOnlyResolved
-            ? {
-                routeOnlyCount: Math.min(
-                  FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS,
-                  (job.progress.routeOnlyCount ?? 0) + 1,
-                ),
+        if (job.oneCardNativeCandidate)
+          job.nativeCandidates.set("one-card-current-owner", job.oneCardNativeCandidate);
+        while (!skipCandidateProcessing && job.nativeCandidates.size > 0) {
+          const [candidateKey, candidate] = job.nativeCandidates.entries().next().value!;
+          if (job.cancelRequested)
+            throw new Error("flow_project_video_import_cancelled");
+          let resolved: Awaited<ReturnType<typeof resolveNativeNavigationCandidate>>;
+          try {
+            resolved = await resolveNativeNavigationCandidate(job, candidate);
+          } catch (error) {
+            const code = error instanceof Error ? error.message : "";
+            if (code.includes("cancelled") || code.includes("navigation_changed"))
+              throw error;
+            if (code.includes("native_traversal_ambiguous")) {
+              stopAtStage("next_candidate_lookup", "native_traversal_ambiguous");
+              addProjectVideoUnresolved(job, candidate.card, "native_card_reacquire_ambiguous");
+              terminal = "incomplete";
+              scanComplete = false;
+              stopReason = "coverage_unproven";
+              break;
+            }
+            if (error instanceof FlowProjectVideoNativeStaleError) {
+              const staleStopCodes: Record<FlowProjectVideosStaleReason, string> = {
+                candidate_not_reacquired: "native_card_reacquire_missing",
+                token_missing_or_obsolete: "native_binding_token_obsolete",
+                owner_detached_or_recycled: "native_binding_owner_detached",
+                registry_generation_changed: "native_binding_generation_changed",
+                observation_changed: "native_binding_observation_changed",
+              };
+              stopAtStage("next_candidate_lookup", staleStopCodes[error.staleReason], error.staleReason);
+              terminal = "incomplete";
+              scanComplete = false;
+              stopReason = "coverage_unproven";
+              break;
+            }
+            if (code.includes("native_binding_stale")) {
+              stopAtStage("next_candidate_lookup", "native_binding_token_obsolete", "token_missing_or_obsolete");
+              terminal = "incomplete";
+              scanComplete = false;
+              stopReason = "coverage_unproven";
+              break;
+            }
+            if (code.includes("native_binding_document_changed")) {
+              stopAtStage("next_candidate_lookup", "native_binding_document_changed");
+              terminal = "incomplete";
+              scanComplete = false;
+              stopReason = "coverage_unproven";
+              break;
+            }
+            addProjectVideoUnresolved(
+              job,
+              candidate.card,
+              nativeCandidateFailureReason(code),
+              undefined,
+              error instanceof FlowProjectVideoConnectionError
+                ? {
+                    ...error.connectionFailure,
+                    phase: error.connectionFailure.phase ?? "before_identity_read",
+                  }
+                : undefined,
+            );
+            stopAtStage(
+              "next_candidate_lookup",
+              error instanceof FlowProjectVideoConnectionError
+                ? error.connectionFailure.reason
+                : nativeCandidateFailureReason(code),
+            );
+            terminal = "incomplete";
+            scanComplete = false;
+            stopReason = "coverage_unproven";
+            break;
+          }
+          let saved: Awaited<ReturnType<typeof dependencies.repositories.upsertFlowClipImport>>;
+          try {
+            saved = await dependencies.repositories.upsertFlowClipImport({
+              ...resolved.clip,
+              title: sanitizeFlowProjectVideoTitle(resolved.clip.title),
+            });
+          } catch {
+            stopAtStage("next_candidate_lookup", "row_persistence_failed");
+            addProjectVideoUnresolved(job, candidate.card, "row_persistence_failed");
+            terminal = "incomplete";
+            scanComplete = false;
+            stopReason = "coverage_unproven";
+            break;
+          }
+          job.nativeCandidates.delete(candidateKey);
+          const routeOnlyResolved = resolved.clip.detailIdentityEvidence === "route_only_preview";
+          job.progress = {
+            ...job.progress,
+            imported: Math.min(FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS, job.progress.imported + (saved.reimported ? 0 : 1)),
+            alreadyPresent: Math.min(FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS, job.progress.alreadyPresent + (saved.reimported ? 1 : 0)),
+            ...(routeOnlyResolved
+              ? { routeOnlyCount: Math.min(FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS, (job.progress.routeOnlyCount ?? 0) + 1) }
+              : {}),
+          };
+          completeStage("next_candidate_lookup");
+          recordRestorationWarning(resolved.restorationWarning);
+          if (resolved.restorationWarning) break;
+        }
+      } else {
+        // Process discovery windows incrementally so virtualized DOM owners and
+        // live tokens are always consumed immediately from the current Gallery.
+        let initialWindowValidated = false;
+        let previousBoundary = "";
+        let stableBoundaryReads = 0;
+        for (let scrollStep = 0; scrollStep <= FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS; scrollStep += 1) {
+          if (job.cancelRequested) throw new Error("flow_project_video_import_cancelled");
+          target = await verifyImportTarget(job);
+          const windowPage = await readSettledWindowPage(target.binding);
+          if (!windowPage.scroll.containerFound) {
+            syncDiscoveredCount(windowPage.cards);
+            stopAtStage(activeStage, "scroll_container_missing");
+            stopReason = "coverage_unproven";
+            terminal = "incomplete";
+            break;
+          }
+          if (windowPage.scroll.busy) {
+            stopAtStage(activeStage, "scroll_busy");
+            stopReason = "coverage_unproven";
+            terminal = "incomplete";
+            break;
+          }
+
+          let windowSlotCursor = 0;
+          let slotFloor = 0;
+          let latestWindowPage = windowPage;
+          while (!job.cancelRequested) {
+            if (!initialWindowValidated) {
+              const validationError = validateWindowCards(latestWindowPage.cards, "initial_inventory");
+              if (validationError) {
+                syncDiscoveredCount(latestWindowPage.cards, slotFloor);
+                stopReason = validationError;
+                terminal = "incomplete";
+                break;
               }
-            : {}),
-        };
-        completeStage("next_candidate_lookup");
-        recordRestorationWarning(resolved.restorationWarning);
-        if (resolved.restorationWarning) break;
+              if (latestWindowPage.cardsCapped || processedPermanentKeys.size + job.unresolvedKeys.size >= FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS) {
+                stopAtStage("initial_inventory", "bound_reached");
+                stopReason = "bound_reached";
+                terminal = "incomplete";
+                break;
+              }
+              for (const key of galleryInventoryKeys(latestWindowPage.cards)) {
+                if (key) job.inventoryKeys.add(key);
+              }
+              initialWindowValidated = true;
+              completeStage("initial_inventory");
+            } else {
+              for (const key of galleryInventoryKeys(latestWindowPage.cards)) {
+                if (key) job.inventoryKeys.add(key);
+              }
+              const validationError = validateWindowCards(latestWindowPage.cards, activeStage);
+              if (validationError) {
+                syncDiscoveredCount(latestWindowPage.cards, slotFloor);
+                if (!startedProcessingCandidates) stopReason = validationError;
+                else stopReason = "coverage_unproven";
+                terminal = "incomplete";
+                break;
+              }
+              if (latestWindowPage.cardsCapped || processedPermanentKeys.size + job.unresolvedKeys.size >= FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS) {
+                stopAtStage(activeStage, "bound_reached");
+                stopReason = "bound_reached";
+                terminal = "incomplete";
+                break;
+              }
+            }
+
+            const unhandledEntries = latestWindowPage.cards
+              .map((card, index) => ({ card, index }))
+              .filter(({ card }) => !isCardHandledInRun(card));
+
+            const anyKnownInWindow = latestWindowPage.cards.some(isCardHandledInRun);
+            if (!anyKnownInWindow && windowSlotCursor > 0) {
+              slotFloor = Math.max(slotFloor, windowSlotCursor);
+              job.asbPreviewRotationObserved = true;
+            }
+            syncDiscoveredCount(latestWindowPage.cards, slotFloor);
+
+            const selectedEntry = slotFloor > 0
+              ? unhandledEntries.find((entry) => entry.index >= slotFloor)
+              : unhandledEntries[0];
+
+            if (!selectedEntry) break;
+
+            startedProcessingCandidates = true;
+            activeStage = "next_candidate_lookup";
+            const selectedCard = selectedEntry.card;
+            const windowScrollTop = latestWindowPage.scroll.top;
+
+            if (selectedCard.assetId && selectedCard.assetStatus === "unique") {
+              target = await verifyImportTarget(job);
+              let resolved: Awaited<ReturnType<typeof resolveProjectVideoCandidate>>;
+              try {
+                resolved = await resolveProjectVideoCandidate(job, target.binding, selectedCard);
+              } catch (error) {
+                if (error instanceof Error && error.message.includes("identity_ambiguous"))
+                  throw error;
+                const code = error instanceof Error ? error.message : "";
+                const mapped = nativeCandidateFailureReason(code);
+                const reason = code.includes("identity_mismatch")
+                  ? "detail_asset_identity_mismatch"
+                  : code.includes("navigation_changed")
+                    ? "navigation_changed"
+                    : code.includes("document_changed")
+                      ? "detail_document_changed"
+                      : mapped !== "detail_stage_unclassified"
+                        ? mapped
+                        : code.includes("selected_asset")
+                          ? "detail_selected_asset_missing"
+                          : "detail_stage_unclassified";
+                addProjectVideoUnresolved(job, selectedCard, reason);
+                processedPermanentKeys.add(`asset:${selectedCard.assetId}`);
+                syncDiscoveredCount(latestWindowPage.cards);
+                completeStage("next_candidate_lookup");
+                windowSlotCursor = selectedEntry.index + 1;
+                if (reason === "navigation_changed") throw error;
+                target = await verifyImportTarget(job);
+                latestWindowPage = await readSettledWindowPage(target.binding);
+                continue;
+              }
+              const saved = await dependencies.repositories.upsertFlowClipImport({
+                ...resolved.clip,
+                title: sanitizeFlowProjectVideoTitle(resolved.clip.title),
+              });
+              processedAssetIds.add(selectedCard.assetId);
+              processedClipIds.add(saved.record.clipId);
+              processedPermanentKeys.add(`asset:${selectedCard.assetId}`);
+              if (selectedCard.observationFingerprint)
+                processedFingerprints.add(selectedCard.observationFingerprint);
+              job.progress = {
+                ...job.progress,
+                imported: Math.min(FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS, job.progress.imported + (saved.reimported ? 0 : 1)),
+                alreadyPresent: Math.min(FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS, job.progress.alreadyPresent + (saved.reimported ? 1 : 0)),
+              };
+              syncDiscoveredCount(latestWindowPage.cards);
+              completeStage("next_candidate_lookup");
+              recordRestorationWarning(resolved.restorationWarning);
+              if (resolved.restorationWarning) break;
+              windowSlotCursor = selectedEntry.index + 1;
+            } else {
+              let resolved: Awaited<ReturnType<typeof resolveNativeNavigationCandidate>>;
+              try {
+                resolved = await resolveNativeNavigationCandidate(job, {
+                  card: selectedCard,
+                  scrollTop: windowScrollTop,
+                });
+              } catch (error) {
+                const code = error instanceof Error ? error.message : "";
+                if (code.includes("cancelled") || code.includes("navigation_changed"))
+                  throw error;
+                if (code.includes("native_traversal_ambiguous")) {
+                  stopAtStage("next_candidate_lookup", "native_traversal_ambiguous");
+                  markUnresolvedCard(selectedCard, "native_card_reacquire_ambiguous");
+                  syncDiscoveredCount(latestWindowPage.cards);
+                  terminal = "incomplete";
+                  scanComplete = false;
+                  stopReason = "coverage_unproven";
+                  break;
+                }
+                if (error instanceof FlowProjectVideoNativeStaleError) {
+                  const staleStopCodes: Record<FlowProjectVideosStaleReason, string> = {
+                    candidate_not_reacquired: "native_card_reacquire_missing",
+                    token_missing_or_obsolete: "native_binding_token_obsolete",
+                    owner_detached_or_recycled: "native_binding_owner_detached",
+                    registry_generation_changed: "native_binding_generation_changed",
+                    observation_changed: "native_binding_observation_changed",
+                  };
+                  syncDiscoveredCount(latestWindowPage.cards);
+                  stopAtStage("next_candidate_lookup", staleStopCodes[error.staleReason], error.staleReason);
+                  terminal = "incomplete";
+                  scanComplete = false;
+                  stopReason = "coverage_unproven";
+                  break;
+                }
+                if (code.includes("native_binding_stale")) {
+                  syncDiscoveredCount(latestWindowPage.cards);
+                  stopAtStage("next_candidate_lookup", "native_binding_token_obsolete", "token_missing_or_obsolete");
+                  terminal = "incomplete";
+                  scanComplete = false;
+                  stopReason = "coverage_unproven";
+                  break;
+                }
+                if (code.includes("native_binding_document_changed")) {
+                  syncDiscoveredCount(latestWindowPage.cards);
+                  stopAtStage("next_candidate_lookup", "native_binding_document_changed");
+                  terminal = "incomplete";
+                  scanComplete = false;
+                  stopReason = "coverage_unproven";
+                  break;
+                }
+                markUnresolvedCard(
+                  selectedCard,
+                  nativeCandidateFailureReason(code),
+                  undefined,
+                  error instanceof FlowProjectVideoConnectionError
+                    ? {
+                        ...error.connectionFailure,
+                        phase: error.connectionFailure.phase ?? "before_identity_read",
+                      }
+                    : undefined,
+                );
+                syncDiscoveredCount(latestWindowPage.cards);
+                stopAtStage(
+                  "next_candidate_lookup",
+                  error instanceof FlowProjectVideoConnectionError
+                    ? error.connectionFailure.reason
+                    : nativeCandidateFailureReason(code),
+                );
+                terminal = "incomplete";
+                scanComplete = false;
+                stopReason = "coverage_unproven";
+                break;
+              }
+
+              const verifiedClipId = resolved.clip.clipId.toLowerCase();
+              const alreadyHandledClipInRun = processedClipIds.has(verifiedClipId);
+              if (!alreadyHandledClipInRun) {
+                let saved: Awaited<ReturnType<typeof dependencies.repositories.upsertFlowClipImport>>;
+                try {
+                  saved = await dependencies.repositories.upsertFlowClipImport({
+                    ...resolved.clip,
+                    title: sanitizeFlowProjectVideoTitle(resolved.clip.title),
+                  });
+                } catch {
+                  syncDiscoveredCount(latestWindowPage.cards);
+                  stopAtStage("next_candidate_lookup", "row_persistence_failed");
+                  markUnresolvedCard(selectedCard, "row_persistence_failed");
+                  syncDiscoveredCount(latestWindowPage.cards);
+                  terminal = "incomplete";
+                  scanComplete = false;
+                  stopReason = "coverage_unproven";
+                  break;
+                }
+                processedClipIds.add(verifiedClipId);
+                processedPermanentKeys.add(`clip:${verifiedClipId}`);
+                const routeOnlyResolved = resolved.clip.detailIdentityEvidence === "route_only_preview";
+                job.progress = {
+                  ...job.progress,
+                  imported: Math.min(FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS, job.progress.imported + (saved.reimported ? 0 : 1)),
+                  alreadyPresent: Math.min(FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS, job.progress.alreadyPresent + (saved.reimported ? 1 : 0)),
+                  ...(routeOnlyResolved
+                    ? { routeOnlyCount: Math.min(FLOW_PROJECT_VIDEO_IMPORT_MAX_CARDS, (job.progress.routeOnlyCount ?? 0) + 1) }
+                    : {}),
+                };
+              } else {
+                job.asbPreviewRotationObserved = true;
+                slotFloor = Math.max(slotFloor, selectedEntry.index + 1);
+              }
+              if (selectedCard.observationFingerprint)
+                processedFingerprints.add(selectedCard.observationFingerprint);
+              windowSlotCursor = selectedEntry.index + 1;
+              syncDiscoveredCount(latestWindowPage.cards, slotFloor);
+              completeStage("next_candidate_lookup");
+              recordRestorationWarning(resolved.restorationWarning);
+              if (resolved.restorationWarning) break;
+            }
+
+            if (job.cancelRequested)
+              throw new Error("flow_project_video_import_cancelled");
+            target = await verifyImportTarget(job);
+            latestWindowPage = await readSettledWindowPage(target.binding);
+            if (!latestWindowPage.scroll.containerFound) {
+              stopAtStage(activeStage, "scroll_container_missing");
+              stopReason = "coverage_unproven";
+              terminal = "incomplete";
+              break;
+            }
+          }
+
+          if (terminal !== "completed" || stopReason) break;
+          if (job.cancelRequested) throw new Error("flow_project_video_import_cancelled");
+
+          if (latestWindowPage.scroll.atBottom) {
+            const boundary = `${latestWindowPage.scroll.top}:${latestWindowPage.scroll.max}:${latestWindowPage.cards.length}`;
+            stableBoundaryReads = boundary === previousBoundary ? stableBoundaryReads + 1 : 1;
+            previousBoundary = boundary;
+            if (stableBoundaryReads >= FLOW_PROJECT_VIDEO_IMPORT_BOUNDARY_READS) {
+              scanComplete = true;
+              break;
+            }
+            await sleepForImport(200);
+            continue;
+          }
+          stableBoundaryReads = 0;
+          if (scrollStep === FLOW_PROJECT_VIDEO_IMPORT_MAX_SCROLL_STEPS) {
+            stopAtStage(activeStage, "scroll_bound_reached");
+            stopReason = "bound_reached";
+            terminal = "incomplete";
+            break;
+          }
+          target = await verifyImportTarget(job);
+          const scrolled = await importPageResult(job, target.binding, "scroll");
+          if (scrolled.status !== "ready") {
+            stopAtStage(activeStage, "scroll_unavailable");
+            stopReason = "coverage_unproven";
+            terminal = "incomplete";
+            break;
+          }
+          if (!scrolled.scroll.moved) {
+            stopAtStage(activeStage, "scroll_did_not_move");
+            stopReason = "coverage_unproven";
+            terminal = "incomplete";
+            break;
+          }
+          await sleepForImport(200);
+        }
+
+        if (terminal === "completed" && !scanComplete && !job.progress.stopStage) {
+          stopAtStage(activeStage, "scroll_bound_reached");
+          stopReason = "bound_reached";
+        }
       }
       if (job.oneCardCheck) {
         if (
