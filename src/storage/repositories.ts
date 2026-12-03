@@ -975,6 +975,7 @@ export class ExtensionRepositories {
       const preservePreviousDetailIdentity =
         previous &&
         input.detailIdentityEvidence !== "route_only_preview" &&
+        input.sourceVideoId === undefined &&
         (input.galleryImportMethod === undefined ||
           (input.detailSelectedAssetId === undefined &&
             previous.detailSelectedAssetId !== undefined &&

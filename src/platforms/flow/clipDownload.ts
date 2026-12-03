@@ -7,6 +7,30 @@ export const FlowClipAssetIdentitySchema = z
   })
   .strict();
 
+export const FlowClipSourceVideoIdentitySchema = z
+  .object({
+    status: z.literal("source_video_identity"),
+    sourceVideoId: z.string().uuid(),
+    identitySource: z.literal("detail_video_src"),
+    video: z
+      .object({
+        width: z.number().int().positive(),
+        height: z.number().int().positive(),
+        duration: z.number().finite().positive(),
+      })
+      .strict(),
+    preview: z
+      .object({
+        protocol: z.literal("https:"),
+        pathType: z.enum(["asb", "uuid_path", "other"]),
+        loaded: z.boolean(),
+        width: z.number().int().nonnegative(),
+        height: z.number().int().nonnegative(),
+      })
+      .strict(),
+  })
+  .strict();
+
 export const FlowClipRouteIdentitySchema = z
   .object({
     status: z.literal("route_only"),
@@ -26,7 +50,7 @@ export const FlowClipRouteIdentitySchema = z
 export const FlowClipDownloadPointSchema = z
   .object({
     status: z.literal("ready"),
-    assetId: z.string().uuid(),
+    sourceVideoId: z.string().uuid(),
     x: z.number().finite().nonnegative(),
     y: z.number().finite().nonnegative(),
   })
@@ -36,7 +60,7 @@ export const FlowClipDownloadPointSchema = z
 export async function prepareFlowClipDownloadInPage(
   projectId: string,
   clipId: string,
-  expectedAssetId: string | null = null,
+  expectedSourceVideoId: string | null = null,
   _openMenu = false,
   identityOnly = false,
 ): Promise<unknown> {
@@ -70,10 +94,34 @@ export async function prepareFlowClipDownloadInPage(
     );
   };
   type SelectedDetailIdentity =
-    | { kind: "identity"; assetId: string }
+    | {
+        kind: "source_video";
+        sourceVideoId: string;
+        sourceUrl: string;
+        selectedButton: HTMLButtonElement;
+        thumbnail: HTMLImageElement;
+        videoElement: HTMLVideoElement;
+        identity: {
+          status: "source_video_identity";
+          sourceVideoId: string;
+          identitySource: "detail_video_src";
+          video: { width: number; height: number; duration: number };
+          preview: {
+            protocol: "https:";
+            pathType: "asb" | "uuid_path" | "other";
+            loaded: boolean;
+            width: number;
+            height: number;
+          };
+        };
+      }
     | {
         kind: "route_only";
         clipId: string;
+        selectedButton: HTMLButtonElement;
+        thumbnail: HTMLImageElement;
+        videoElement?: HTMLVideoElement;
+        sourceUrl?: string;
         preview: {
           protocol: "https:";
           pathType: "asb" | "uuid_path" | "other";
@@ -86,13 +134,10 @@ export async function prepareFlowClipDownloadInPage(
 
   const normalizedRouteClipId = clipId.toLowerCase();
 
-  /**
-   * Separates the detail route clip ID, the selected rail thumbnail preview URL,
-   * The thumbnail is never treated as the clip's video/media asset ID.
-   */
+  /** The rail image is preview evidence; source identity comes from the player. */
   const selectedAsset = (): SelectedDetailIdentity => {
     const buttons = [
-      ...document.querySelectorAll(
+      ...document.querySelectorAll<HTMLButtonElement>(
         'flow-navigation-rail-thumbnail button[aria-current="true"]',
       ),
     ].filter(visible);
@@ -157,28 +202,126 @@ export async function prepareFlowClipDownloadInPage(
           kind: "blocked",
           reason: "flow_clip_selected_asset_host_unsupported",
         };
-      if (isSupportedAssetHost || isSupportedAsbPreview)
+      const preview = {
+        protocol: "https:" as const,
+        pathType: isAsbPreviewPath
+          ? "asb" as const
+          : /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(imageUrl.pathname)
+            ? "uuid_path" as const
+            : "other" as const,
+        loaded: image.complete && image.naturalWidth > 0 && image.naturalHeight > 0,
+        width: Math.max(0, Math.round(image.naturalWidth)),
+        height: Math.max(0, Math.round(image.naturalHeight)),
+      };
+      const routeOnly = (videoElement?: HTMLVideoElement, sourceUrl?: string) => ({
+        kind: "route_only" as const,
+        clipId: normalizedRouteClipId,
+        selectedButton,
+        thumbnail: image,
+        ...(videoElement ? { videoElement } : {}),
+        ...(sourceUrl ? { sourceUrl } : {}),
+        preview,
+      });
+      const excludedVideoOwners =
+        "flow-video-tile, flow-grid-tile-container[role='group'], flow-gallery, flow-image-tile, flow-base-prompt-box, flow-rich-text-editor, flow-video-ingredient-chip, flow-image-ingredient-chip, flow-character-ingredient-chip, [role='listitem'], [role='gridcell'], [contenteditable='true'], [role='textbox']";
+      const players = [
+        ...document.querySelectorAll<HTMLVideoElement>("video"),
+      ].filter(
+        (video) => visible(video) && !video.closest(excludedVideoOwners),
+      );
+      if (players.length > 1)
         return {
-          kind: "route_only",
-          clipId: normalizedRouteClipId,
-          preview: {
-            protocol: "https:",
-            pathType: isAsbPreviewPath
-              ? "asb"
-              : /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(imageUrl.pathname)
-                ? "uuid_path"
-                : "other",
-            loaded: image.complete && image.naturalWidth > 0 && image.naturalHeight > 0,
-            width: Math.max(0, Math.round(image.naturalWidth)),
-            height: Math.max(0, Math.round(image.naturalHeight)),
-          },
+          kind: "blocked",
+          reason: "flow_clip_detail_video_ambiguous",
         };
-      return { kind: "blocked", reason: "flow_clip_selected_asset_source_invalid" };
+      const video = players[0];
+      if (!video) return routeOnly();
+      const rawVideoSource =
+        video.currentSrc?.trim() || video.getAttribute("src")?.trim() || "";
+      if (!rawVideoSource) return routeOnly(video);
+      let videoUrl: URL;
+      try {
+        videoUrl = new URL(rawVideoSource);
+      } catch {
+        return {
+          kind: "blocked",
+          reason: "flow_clip_detail_video_source_invalid",
+        };
+      }
+      if (videoUrl.username || videoUrl.password)
+        return {
+          kind: "blocked",
+          reason: "flow_clip_detail_video_source_invalid",
+        };
+      if (videoUrl.protocol !== "https:")
+        return {
+          kind: "blocked",
+          reason: "flow_clip_detail_video_scheme_unsupported",
+        };
+      if (
+        !["flow-content.google", "storage.googleapis.com"].includes(
+          videoUrl.hostname,
+        ) ||
+        (videoUrl.port && videoUrl.port !== "443")
+      )
+        return {
+          kind: "blocked",
+          reason: "flow_clip_detail_video_host_unsupported",
+        };
+      const sourceIds = [
+        ...new Set(
+          videoUrl.pathname
+            .match(
+              /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,
+            )
+            ?.map((id) => id.toLowerCase()) ?? [],
+        ),
+      ];
+      if (!sourceIds.length)
+        return {
+          kind: "blocked",
+          reason: "flow_clip_detail_video_source_id_missing",
+        };
+      if (sourceIds.length !== 1)
+        return {
+          kind: "blocked",
+          reason: "flow_clip_detail_video_source_id_ambiguous",
+        };
+      const duration = video.duration;
+      if (
+        video.readyState < 1 ||
+        video.videoWidth <= 0 ||
+        video.videoHeight <= 0 ||
+        !Number.isFinite(duration) ||
+        duration <= 0
+      )
+        return routeOnly(video, rawVideoSource);
+      const sourceVideoId = sourceIds[0]!;
+      return {
+        kind: "source_video",
+        sourceVideoId,
+        sourceUrl: rawVideoSource,
+        selectedButton,
+        thumbnail: image,
+        videoElement: video,
+        identity: {
+          status: "source_video_identity",
+          sourceVideoId,
+          identitySource: "detail_video_src",
+          video: {
+            width: Math.round(video.videoWidth),
+            height: Math.round(video.videoHeight),
+            duration,
+          },
+          preview,
+        },
+      };
     } catch {
       return { kind: "blocked", reason: "flow_clip_selected_asset_source_invalid" };
     }
   };
   if (!routeMatches()) return blocked("flow_clip_detail_route_mismatch");
+  const startingRoute = location.href;
   const selected = selectedAsset();
   if (selected.kind === "blocked")
     return blocked(
@@ -186,10 +329,26 @@ export async function prepareFlowClipDownloadInPage(
         ? selected.reason
         : "flow_clip_selected_asset_unavailable",
     );
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  if (location.href !== startingRoute || !routeMatches())
+    return blocked("flow_clip_detail_route_changed");
+  const confirmed = selectedAsset();
+  if (confirmed.kind === "blocked") return blocked(confirmed.reason);
+  if (
+    selected.kind !== confirmed.kind ||
+    selected.selectedButton !== confirmed.selectedButton ||
+    selected.thumbnail !== confirmed.thumbnail ||
+    selected.videoElement !== confirmed.videoElement ||
+    selected.sourceUrl !== confirmed.sourceUrl ||
+    (selected.kind === "source_video" &&
+      (confirmed.kind !== "source_video" ||
+        selected.sourceVideoId !== confirmed.sourceVideoId))
+  )
+    return blocked("flow_clip_detail_video_changed");
   if (selected.kind === "route_only") {
     if (!identityOnly)
       return blocked("flow_clip_selected_asset_identity_unverified");
-    if (expectedAssetId)
+    if (expectedSourceVideoId)
       return blocked("flow_clip_selected_asset_identity_unverified");
     return {
       status: "route_only",
@@ -197,11 +356,13 @@ export async function prepareFlowClipDownloadInPage(
       preview: selected.preview,
     };
   }
-  const assetId = selected.assetId;
-  if (expectedAssetId && assetId !== expectedAssetId)
+  // This is the source-media UUID observed on the detail player. It is not
+  // the detail route clip ID or evidence about the downloaded output.
+  const sourceVideoId = selected.sourceVideoId;
+  if (expectedSourceVideoId && sourceVideoId !== expectedSourceVideoId)
     return blocked("flow_clip_selected_asset_changed");
 
-  if (identityOnly) return { status: "identity", assetId };
+  if (identityOnly) return selected.identity;
 
   const controls = [
     ...document.querySelectorAll<HTMLButtonElement>(
@@ -218,7 +379,10 @@ export async function prepareFlowClipDownloadInPage(
     if (!routeMatches())
       return blocked("flow_clip_selected_asset_changed");
     const current = selectedAsset();
-    if (current.kind !== "identity" || current.assetId !== assetId)
+    if (
+      current.kind !== "source_video" ||
+      current.sourceVideoId !== sourceVideoId
+    )
       return blocked("flow_clip_selected_asset_changed");
     if (
       !trigger.isConnected ||
@@ -262,7 +426,7 @@ export async function prepareFlowClipDownloadInPage(
       !option.contains(hit)
     )
       return blocked("flow_clip_quality_obscured");
-    return { status: "ready", assetId, x, y };
+    return { status: "ready", sourceVideoId, x, y };
   };
   const ready = findPoint();
   if (ready || !_openMenu)

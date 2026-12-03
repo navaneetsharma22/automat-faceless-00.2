@@ -6,7 +6,10 @@ import {
   flowClipImportRouteMatches,
 } from "../../src/domain/media/flowClipImport";
 import { inspectCurrentFlowClipInPage } from "../../src/platforms/flow/clipImport";
-import { prepareFlowClipDownloadInPage } from "../../src/platforms/flow/clipDownload";
+import {
+  FlowClipSourceVideoIdentitySchema,
+  prepareFlowClipDownloadInPage,
+} from "../../src/platforms/flow/clipDownload";
 import { ExtensionRepositories } from "../../src/storage/repositories";
 import { createMemoryRepositoryDatabase } from "./repositoryTestSupport";
 
@@ -344,6 +347,125 @@ describe("Flow detail clip import proof of concept", () => {
         { project: "other-project" },
       ),
     ).toEqual({ status: "blocked", reason: "flow_clip_detail_route_mismatch" });
+  });
+
+  it("serializes the production reader and binds ASB previews to a unique stable detail video source", async () => {
+    const sourceIds = [
+      "407209b8-2f9d-4aaf-9fab-b8e1484194a9",
+      "517209b8-2f9d-4aaf-9fab-b8e1484194aa",
+    ];
+    const makeDetail = (routeClip: string, videoSrc: string) => {
+      const dom = new JSDOM(
+        `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow.google.com/asb/opaque-preview=s512"></button></flow-navigation-rail-thumbnail>
+         <video src="${videoSrc}"></video>
+         <button aria-label="Download media"></button><div role="menu"><button role="menuitem">1080p Upscaled</button></div>`,
+        {
+          url: `https://flow.google.com/project/project-test/edit/${routeClip}`,
+          runScripts: "outside-only",
+        },
+      );
+      dom.window.HTMLElement.prototype.getBoundingClientRect = () =>
+        ({ x: 0, y: 0, width: 320, height: 180, top: 0, right: 320, bottom: 180, left: 0, toJSON: () => ({}) }) as DOMRect;
+      const image = dom.window.document.querySelector("img")!;
+      Object.defineProperties(image, {
+        complete: { configurable: true, value: true },
+        naturalWidth: { configurable: true, value: 512 },
+        naturalHeight: { configurable: true, value: 288 },
+      });
+      const video = dom.window.document.querySelector("video")!;
+      Object.defineProperties(video, {
+        readyState: { configurable: true, value: 1 },
+        videoWidth: { configurable: true, value: 1280 },
+        videoHeight: { configurable: true, value: 720 },
+        duration: { configurable: true, value: 8.042667 },
+      });
+      const clicks = vi.fn();
+      dom.window.document.querySelector("[aria-label='Download media']")!
+        .addEventListener("click", clicks);
+      dom.window.document.querySelector("[role='menuitem']")!
+        .addEventListener("click", clicks);
+      const reader = dom.window.eval(
+        `(${prepareFlowClipDownloadInPage.toString()})`,
+      ) as (...args: [string, string, null, boolean, boolean]) => Promise<unknown>;
+      return { dom, video, reader, clicks };
+    };
+
+    for (const [index, routeClip] of [clipOne, clipTwo].entries()) {
+      const sourceVideoId = sourceIds[index]!;
+      const fixture = makeDetail(
+        routeClip,
+        `https://flow-content.google/video/${sourceVideoId}`,
+      );
+      const result = await fixture.reader("project-test", routeClip, null, false, true);
+      expect(FlowClipSourceVideoIdentitySchema.safeParse(result).success).toBe(true);
+      expect(result).toMatchObject({
+        status: "source_video_identity",
+        sourceVideoId,
+        identitySource: "detail_video_src",
+        video: { width: 1280, height: 720, duration: 8.042667 },
+        preview: { pathType: "asb", width: 512, height: 288 },
+      });
+      expect(JSON.stringify(result)).not.toContain("opaque-preview");
+      expect(JSON.stringify(result)).not.toContain(routeClip);
+      expect(fixture.clicks).not.toHaveBeenCalled();
+      fixture.dom.window.close();
+    }
+
+    const ambiguous = makeDetail(
+      clipOne,
+      `https://flow-content.google/video/${sourceIds[0]}`,
+    );
+    const secondPlayer = ambiguous.video.cloneNode(true);
+    ambiguous.dom.window.document.body.append(secondPlayer);
+    expect(
+      await ambiguous.reader("project-test", clipOne, null, false, true),
+    ).toMatchObject({ status: "blocked", reason: "flow_clip_detail_video_ambiguous" });
+    ambiguous.dom.window.close();
+
+    const exclusions = makeDetail(
+      clipOne,
+      `https://flow-content.google/video/${sourceIds[0]}`,
+    );
+    const hidden = exclusions.video.cloneNode(true) as HTMLVideoElement;
+    hidden.hidden = true;
+    exclusions.dom.window.document.body.append(hidden);
+    const unrelated = exclusions.dom.window.document.createElement("flow-video-tile");
+    unrelated.append(exclusions.video.cloneNode(true));
+    exclusions.dom.window.document.body.append(unrelated);
+    expect(
+      await exclusions.reader("project-test", clipOne, null, false, true),
+    ).toMatchObject({ status: "source_video_identity", sourceVideoId: sourceIds[0] });
+    exclusions.dom.window.close();
+
+    const changing = makeDetail(
+      clipOne,
+      `https://flow-content.google/video/${sourceIds[0]}`,
+    );
+    const windowSetTimeout = changing.dom.window.setTimeout.bind(changing.dom.window);
+    changing.dom.window.setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+      if (delay === 0)
+        changing.video.setAttribute("src", `https://flow-content.google/video/${sourceIds[1]}`);
+      return windowSetTimeout(callback, delay, ...args);
+    }) as typeof changing.dom.window.setTimeout;
+    expect(
+      await changing.reader("project-test", clipOne, null, false, true),
+    ).toMatchObject({ status: "blocked", reason: "flow_clip_detail_video_changed" });
+    changing.dom.window.close();
+
+    const changingRoute = makeDetail(
+      clipOne,
+      `https://flow-content.google/video/${sourceIds[0]}`,
+    );
+    const routeSetTimeout = changingRoute.dom.window.setTimeout.bind(changingRoute.dom.window);
+    changingRoute.dom.window.setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+      if (delay === 0)
+        changingRoute.dom.window.history.pushState({}, "", `/project/project-test/edit/${clipTwo}`);
+      return routeSetTimeout(callback, delay, ...args);
+    }) as typeof changingRoute.dom.window.setTimeout;
+    expect(
+      await changingRoute.reader("project-test", clipOne, null, false, true),
+    ).toMatchObject({ status: "blocked", reason: "flow_clip_detail_route_changed" });
+    changingRoute.dom.window.close();
   });
 
   it("validates route-only schema constraints and clears stale asset identity on route-only reimport", async () => {

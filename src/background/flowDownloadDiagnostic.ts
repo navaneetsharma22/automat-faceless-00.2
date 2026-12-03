@@ -19,6 +19,7 @@ import {
   FlowClipAssetIdentitySchema,
   FlowClipDownloadPointSchema,
   FlowClipRouteIdentitySchema,
+  FlowClipSourceVideoIdentitySchema,
   prepareFlowClipDownloadInPage,
 } from "../platforms/flow/clipDownload";
 import {
@@ -1312,7 +1313,9 @@ export function createFlowDownloadDiagnosticManager(
           galleryImportMethod: "source_asset";
           galleryAssetId: string;
           galleryIdentityEvidence: "detail_selected_asset_match";
-          detailSelectedAssetId: string;
+          detailSelectedAssetId?: string;
+          sourceVideoId?: string;
+          sourceVideoIdentitySource?: "detail_video_src";
         }
       | undefined;
     let resolutionFailure = "flow_project_video_import_detail_route_not_observed";
@@ -1378,6 +1381,9 @@ export function createFlowDownloadDiagnosticManager(
           const assetIdentity = FlowClipAssetIdentitySchema.safeParse(
             assetResult[0]?.result,
           );
+          const sourceVideoIdentity = FlowClipSourceVideoIdentitySchema.safeParse(
+            assetResult[0]?.result,
+          );
           if (!metadata.success) {
             resolutionFailure = metadataResult[0]?.result === undefined
               ? "flow_project_video_import_detail_route_parse_failed"
@@ -1392,12 +1398,15 @@ export function createFlowDownloadDiagnosticManager(
             resolutionFailure = "flow_project_video_import_identity_mismatch";
             break;
           }
-          if (!assetIdentity.success) {
+          if (!assetIdentity.success && !sourceVideoIdentity.success) {
             resolutionFailure = selectedAssetFailureCode(assetResult[0]?.result);
             await sleepForImport(150);
             continue;
           }
-          if (assetIdentity.data.assetId !== card.assetId) {
+          const detailSourceId = sourceVideoIdentity.success
+            ? sourceVideoIdentity.data.sourceVideoId
+            : assetIdentity.data!.assetId;
+          if (detailSourceId !== card.assetId) {
             resolutionFailure = "flow_project_video_import_identity_mismatch";
             break;
           }
@@ -1412,7 +1421,13 @@ export function createFlowDownloadDiagnosticManager(
             galleryImportMethod: "source_asset",
             galleryAssetId: card.assetId,
             galleryIdentityEvidence: "detail_selected_asset_match",
-            detailSelectedAssetId: assetIdentity.data.assetId,
+            ...(sourceVideoIdentity.success
+              ? {
+                  sourceVideoId: sourceVideoIdentity.data.sourceVideoId,
+                  sourceVideoIdentitySource:
+                    sourceVideoIdentity.data.identitySource,
+                }
+              : { detailSelectedAssetId: assetIdentity.data!.assetId }),
           };
           detailReadCompleted = true;
           break;
@@ -1439,7 +1454,10 @@ export function createFlowDownloadDiagnosticManager(
   const selectedAssetFailureCode = (assetResultValue: unknown) => {
     if (assetResultValue === undefined)
       return "flow_project_video_import_detail_selected_asset_result_missing";
-    if (FlowClipRouteIdentitySchema.safeParse(assetResultValue).success)
+    if (
+      FlowClipRouteIdentitySchema.safeParse(assetResultValue).success ||
+      FlowClipSourceVideoIdentitySchema.safeParse(assetResultValue).success
+    )
       return "flow_project_video_import_detail_route_identity_only";
     const assetReason =
       assetResultValue &&
@@ -1475,6 +1493,22 @@ export function createFlowDownloadDiagnosticManager(
         "flow_project_video_import_detail_selected_asset_id_ambiguous",
       flow_clip_selected_asset_source_invalid:
         "flow_project_video_import_detail_selected_asset_extraction_failed",
+      flow_clip_detail_video_ambiguous:
+        "flow_project_video_import_detail_video_ambiguous",
+      flow_clip_detail_video_source_invalid:
+        "flow_project_video_import_detail_video_source_invalid",
+      flow_clip_detail_video_scheme_unsupported:
+        "flow_project_video_import_detail_video_scheme_unsupported",
+      flow_clip_detail_video_host_unsupported:
+        "flow_project_video_import_detail_video_host_unsupported",
+      flow_clip_detail_video_source_id_missing:
+        "flow_project_video_import_detail_video_source_id_missing",
+      flow_clip_detail_video_source_id_ambiguous:
+        "flow_project_video_import_detail_video_source_id_ambiguous",
+      flow_clip_detail_video_changed:
+        "flow_project_video_import_detail_video_changed",
+      flow_clip_detail_route_changed:
+        "flow_project_video_import_detail_route_changed",
     };
     return (
       mapped[assetReason] ??
@@ -1500,7 +1534,9 @@ export function createFlowDownloadDiagnosticManager(
           thumbnail: FlowClipThumbnailMetadata;
           galleryImportMethod: "native_card_navigation";
           detailSelectedAssetId?: string;
-          detailIdentityEvidence: "selected_asset_uuid" | "route_only_preview";
+          sourceVideoId?: string;
+          sourceVideoIdentitySource?: "detail_video_src";
+          detailIdentityEvidence?: "selected_asset_uuid" | "route_only_preview";
         }
       | undefined;
     let restorationFailure: FlowProjectVideosImportProgress["restorationWarning"];
@@ -1845,6 +1881,9 @@ export function createFlowDownloadDiagnosticManager(
         const selectedAsset = FlowClipAssetIdentitySchema.safeParse(
           assetResult[0]?.result,
         );
+        const selectedSourceVideo = FlowClipSourceVideoIdentitySchema.safeParse(
+          assetResult[0]?.result,
+        );
         const selectedRouteOnly = FlowClipRouteIdentitySchema.safeParse(
           assetResult[0]?.result,
         );
@@ -1884,7 +1923,23 @@ export function createFlowDownloadDiagnosticManager(
           await sleepForImport(150);
           continue;
         }
-        if (!selectedAsset.success && !selectedRouteOnly.success) {
+        if (
+          selectedSourceVideo.success &&
+          candidate.card.assetId &&
+          candidate.card.assetId !== selectedSourceVideo.data.sourceVideoId
+        ) {
+          detailDocumentRead = false;
+          stableIdentityReads = 0;
+          previousStableRead = "";
+          detailReadFailure = "flow_project_video_import_identity_mismatch";
+          await sleepForImport(150);
+          continue;
+        }
+        if (
+          !selectedAsset.success &&
+          !selectedSourceVideo.success &&
+          !selectedRouteOnly.success
+        ) {
           detailDocumentRead = false;
           stableIdentityReads = 0;
           previousStableRead = "";
@@ -1961,7 +2016,9 @@ export function createFlowDownloadDiagnosticManager(
         detailReadFailure = "flow_project_video_import_detail_identity_unstable";
         const detailIdentityKey = selectedAsset.success
           ? `asset:${selectedAsset.data.assetId}`
-          : `route_only:${selectedRouteOnly.data!.preview.pathType}:${selectedRouteOnly.data!.preview.loaded}:${selectedRouteOnly.data!.preview.width}x${selectedRouteOnly.data!.preview.height}`;
+          : selectedSourceVideo.success
+            ? `source_video:${selectedSourceVideo.data.sourceVideoId}:${selectedSourceVideo.data.video.width}x${selectedSourceVideo.data.video.height}:${selectedSourceVideo.data.video.duration}`
+            : `route_only:${selectedRouteOnly.data!.preview.pathType}:${selectedRouteOnly.data!.preview.loaded}:${selectedRouteOnly.data!.preview.width}x${selectedRouteOnly.data!.preview.height}`;
         const stableRead = `${connectedIdentity.detailUrl}:${connectedIdentity.clipId}:${detailIdentityKey}:${detailTarget.binding.documentId}`;
         stableIdentityReads = stableRead === previousStableRead
           ? stableIdentityReads + 1
@@ -1979,7 +2036,19 @@ export function createFlowDownloadDiagnosticManager(
                 detailSelectedAssetId: selectedAsset.data.assetId,
                 detailIdentityEvidence: "selected_asset_uuid",
               }
-            : {
+            : selectedSourceVideo.success
+              ? {
+                  projectId,
+                  clipId: connectedIdentity.clipId,
+                  detailUrl: connectedIdentity.detailUrl,
+                  title: metadata.data.title || candidate.card.title,
+                  thumbnail: metadata.data.thumbnail,
+                  galleryImportMethod: "native_card_navigation",
+                  sourceVideoId: selectedSourceVideo.data.sourceVideoId,
+                  sourceVideoIdentitySource:
+                    selectedSourceVideo.data.identitySource,
+                }
+              : {
                 projectId,
                 clipId: connectedIdentity.clipId,
                 detailUrl: connectedIdentity.detailUrl,
@@ -2066,6 +2135,14 @@ export function createFlowDownloadDiagnosticManager(
       ["detail_selected_asset_id_ambiguous", "detail_selected_asset_id_ambiguous"],
       ["detail_selected_asset_extraction_failed", "detail_selected_asset_extraction_failed"],
       ["detail_selected_asset_schema_invalid", "detail_selected_asset_schema_invalid"],
+      ["detail_video_ambiguous", "detail_video_ambiguous"],
+      ["detail_video_source_invalid", "detail_video_source_invalid"],
+      ["detail_video_scheme_unsupported", "detail_video_scheme_unsupported"],
+      ["detail_video_host_unsupported", "detail_video_host_unsupported"],
+      ["detail_video_source_id_missing", "detail_video_source_id_missing"],
+      ["detail_video_source_id_ambiguous", "detail_video_source_id_ambiguous"],
+      ["detail_video_changed", "detail_video_changed"],
+      ["detail_route_changed", "detail_route_changed"],
       ["selected_detail_identity_missing", "detail_selected_asset_missing"],
       ["detail_page_not_ready", "detail_page_not_ready"],
       ["detail_identity_unstable", "detail_identity_unstable"],
@@ -2860,7 +2937,7 @@ export function createFlowDownloadDiagnosticManager(
   async function arm(
     identityCaptureEnabled = false,
     detailClipRecordId?: string,
-    automaticAssetId?: string,
+    automaticSourceVideoId?: string,
   ) {
     await loaded;
     return enqueue(async () => {
@@ -2895,7 +2972,7 @@ export function createFlowDownloadDiagnosticManager(
           !flowClipImportRouteMatches(detailClipRow)
         )
           throw new Error("flow_clip_import_row_unverified");
-        if (!automaticAssetId && !isFlow1080pProofClip(detailClipRow.clipId))
+        if (!automaticSourceVideoId && !isFlow1080pProofClip(detailClipRow.clipId))
           throw new Error("flow_clip_not_in_single_row_scope");
         if (detailClipRow.projectId !== binding.projectId)
           throw new Error("flow_clip_project_mismatch");
@@ -2953,23 +3030,23 @@ export function createFlowDownloadDiagnosticManager(
         mainFrameId: "pending",
         identityCaptureEnabled: captureIdentityEnabled,
         captureMode,
-        ...(automaticAssetId && detailClipRow ? {
+      ...(automaticSourceVideoId && detailClipRow ? {
           automaticDownload: {
             recordId: detailClipRow.id,
             clipId: detailClipRow.clipId,
             selectedAssetFingerprint: await fingerprintFlowAssetPath(
               sessionId,
-              `https://flow.google.com/project/${binding.projectId}/edit/${automaticAssetId}`,
+              `https://flow.google.com/project/${binding.projectId}/edit/${automaticSourceVideoId}`,
               binding.projectId,
             ),
-            filenameMediaFingerprint: await fingerprintFlowMediaIdentifier(sessionId, automaticAssetId.split("-")[0]),
+            filenameMediaFingerprint: await fingerprintFlowMediaIdentifier(sessionId, automaticSourceVideoId.split("-")[0]),
             dispatchState: "preparing",
             inputAttempted: false,
           },
         } : {}),
         ...(detailClipRow
           ? {
-              detailMetadataCaptureEnabled: !automaticAssetId,
+              detailMetadataCaptureEnabled: !automaticSourceVideoId,
               detailMetadataFields: [],
               detailMetadataBodyDiagnostics: [],
               detailMetadataBodiesOmitted: 0,
@@ -3045,8 +3122,8 @@ export function createFlowDownloadDiagnosticManager(
             documentIds: [binding.documentId],
           },
           world: "ISOLATED",
-          func: automaticAssetId ? prepareFlowClipDownloadInPage : installFlowGalleryDownloadObserver,
-          args: automaticAssetId ? [binding.projectId, detailClipRow!.clipId, automaticAssetId, false] : [
+          func: automaticSourceVideoId ? prepareFlowClipDownloadInPage : installFlowGalleryDownloadObserver,
+          args: automaticSourceVideoId ? [binding.projectId, detailClipRow!.clipId, automaticSourceVideoId, false] : [
             sessionId,
             binding.projectId,
             captureIdentityEnabled,
@@ -3055,7 +3132,7 @@ export function createFlowDownloadDiagnosticManager(
             assetPathFingerprint,
           ],
         });
-        const automaticPoint = automaticAssetId
+        const automaticPoint = automaticSourceVideoId
           ? FlowClipDownloadPointSchema.safeParse(injected[0]?.result)
           : undefined;
         const observerResult = automaticPoint?.success
@@ -3087,7 +3164,7 @@ export function createFlowDownloadDiagnosticManager(
           await persist({
             ...current!,
             detailMenuBoundAtArm: true,
-            detailObserverInstalledAtArm: !automaticAssetId,
+            detailObserverInstalledAtArm: !automaticSourceVideoId,
             detailObserverReplacedAtArm: observerResult.replaced === true,
             detailObserverLifecycleStatus: "active",
             menuBinding: {
@@ -3187,7 +3264,7 @@ export function createFlowDownloadDiagnosticManager(
         throw new Error(knownReason.success ? knownReason.data : "flow_clip_download_preparation_failed");
       }
       failureStage = "arming";
-      const armed = await arm(true, recordId, point.data.assetId);
+      const armed = await arm(true, recordId, point.data.sourceVideoId);
       if (armed.status === "idle")
         throw new Error("flow_clip_download_arm_failed");
       armedSessionId = armed.sessionId;
@@ -3211,7 +3288,7 @@ export function createFlowDownloadDiagnosticManager(
           target: { tabId: selected.tabId, documentIds: [binding.documentId] },
           world: "ISOLATED",
           func: prepareFlowClipDownloadInPage,
-          args: [row.projectId, row.clipId, point.data.assetId, false],
+          args: [row.projectId, row.clipId, point.data.sourceVideoId, false],
         });
         const finalPoint = FlowClipDownloadPointSchema.safeParse(
           checked[0]?.result,
@@ -4115,10 +4192,16 @@ export function createFlowDownloadDiagnosticManager(
             }, "interrupted");
             return;
           }
-          const identity = FlowClipAssetIdentitySchema.safeParse(identityResult[0]?.result);
-          const assetFingerprint = identity.success ? await fingerprintFlowAssetPath(
+          const legacyIdentity = FlowClipAssetIdentitySchema.safeParse(identityResult[0]?.result);
+          const sourceVideoIdentity = FlowClipSourceVideoIdentitySchema.safeParse(identityResult[0]?.result);
+          const sourceVideoId = sourceVideoIdentity.success
+            ? sourceVideoIdentity.data.sourceVideoId
+            : legacyIdentity.success
+              ? legacyIdentity.data.assetId
+              : undefined;
+          const assetFingerprint = sourceVideoId ? await fingerprintFlowAssetPath(
             record.sessionId,
-            `https://flow.google.com/project/${record.projectId}/edit/${identity.data.assetId}`,
+            `https://flow.google.com/project/${record.projectId}/edit/${sourceVideoId}`,
             record.projectId,
           ) : undefined;
           if (route?.projectId !== record.projectId || route.clipId !== record.automaticDownload.clipId ||

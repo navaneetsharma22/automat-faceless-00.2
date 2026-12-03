@@ -43,6 +43,7 @@ function createTraversalHarness(options: {
   busyAfterRestoreSnapshots?: number;
   useRealDetailReader?: boolean;
   detailThumbnailUrlForIndex?: (index: number) => string;
+  detailVideoUrlForIndex?: (index: number) => string;
   detailImageNaturalDimensions?: { width: number; height: number };
   detailUrlOverride?: (clipUrl: string) => string;
   cardTitle?: string;
@@ -325,6 +326,7 @@ function createTraversalHarness(options: {
                     <flow-navigation-rail-thumbnail>
                       <button aria-current="true"><img src="${thumbUrl}"></button>
                     </flow-navigation-rail-thumbnail>
+                    ${options.detailVideoUrlForIndex ? `<video src="${options.detailVideoUrlForIndex(clipIndex)}"></video>` : ""}
                     <button aria-label="Download media" aria-expanded="false"></button>
                     <div role="menu" hidden><button role="menuitem">1080p Upscaled</button></div>
                   </body></html>`,
@@ -340,6 +342,15 @@ function createTraversalHarness(options: {
                       naturalHeight: { configurable: true, value: options.detailImageNaturalDimensions.height },
                     });
                   }
+                }
+                const detailVideo = detailDom.window.document.querySelector("video");
+                if (detailVideo) {
+                  Object.defineProperties(detailVideo, {
+                    readyState: { configurable: true, value: 1 },
+                    videoWidth: { configurable: true, value: 1280 },
+                    videoHeight: { configurable: true, value: 720 },
+                    duration: { configurable: true, value: 8.042667 },
+                  });
                 }
                 detailDom.window.HTMLElement.prototype.getBoundingClientRect = () =>
                   ({ x: 0, y: 0, width: 320, height: 180, top: 0, right: 320, bottom: 180, left: 0, toJSON: () => ({}) }) as DOMRect;
@@ -917,13 +928,18 @@ describe("Flow Gallery traversal production integration", () => {
     harness.dispose();
   }, 15_000);
 
-  it("imports same-title routes with explicit route-only evidence for HTTPS ASB previews, then reimports without duplicates", async () => {
+  it("imports same-title routes from selected detail video sources beside HTTPS ASB previews, then reimports without duplicates", async () => {
+    const sourceVideoIds = [
+      "407209b8-2f9d-4aaf-9fab-b8e1484194a9",
+      "517209b8-2f9d-4aaf-9fab-b8e1484194aa",
+    ];
     const harness = createTraversalHarness({
       nonOverflowingTwoClips: true,
       flowOrigin: true,
       useRealDetailReader: true,
       cardTitle: "White serpent gliding in swamp",
       detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/opaque-preview-token-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${sourceVideoIds[index]}`,
       detailImageNaturalDimensions: { width: 512, height: 288 },
     });
     const { manager, repositories, getDetailMenuClicks } = await harness.setup();
@@ -936,14 +952,14 @@ describe("Flow Gallery traversal production integration", () => {
 
     expect(progress).toMatchObject({
       status: "completed", discovered: 2, imported: 2, alreadyPresent: 0,
-      unresolved: 0, routeOnlyCount: 2,
+      unresolved: 0,
     });
-    const routeOnlyRows = await repositories.listFlowClipImports();
-    expect(routeOnlyRows.map((row) => row.clipId)).toEqual(clips.slice(0, 2));
-    expect(routeOnlyRows.every((row) =>
-      row.detailSelectedAssetId === undefined &&
-      row.detailIdentityEvidence === "route_only_preview",
-    )).toBe(true);
+    const importedRows = await repositories.listFlowClipImports();
+    expect(importedRows.map((row) => [row.clipId, row.sourceVideoId, row.sourceVideoIdentitySource])).toEqual([
+      [clips[0], sourceVideoIds[0], "detail_video_src"],
+      [clips[1], sourceVideoIds[1], "detail_video_src"],
+    ]);
+    expect(importedRows.every((row) => row.detailSelectedAssetId === undefined && row.detailIdentityEvidence === undefined)).toBe(true);
     expect(getDetailMenuClicks()).toBe(0);
 
     await manager.startProjectVideoImport();
@@ -952,7 +968,7 @@ describe("Flow Gallery traversal production integration", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       progress = await manager.getProjectVideoImport();
     }
-    expect(progress).toMatchObject({ status: "completed", imported: 0, alreadyPresent: 2, unresolved: 0, routeOnlyCount: 2 });
+    expect(progress).toMatchObject({ status: "completed", imported: 0, alreadyPresent: 2, unresolved: 0 });
     expect(await repositories.listFlowClipImports()).toHaveLength(2);
     expect(getDetailMenuClicks()).toBe(0);
     harness.dispose();

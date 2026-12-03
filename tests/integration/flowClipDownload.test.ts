@@ -9,7 +9,7 @@ import { BUILD_ID, PROTOCOL_VERSION } from "../../src/shared/buildInfo";
 
 const projectId = "000936e1-dc7a-4421-988b-d4c66a804aed";
 const clipId = "c2989a6e-7cae-4cbf-84f2-51a44ddfd1fa";
-const assetId = "d8d91f05-e14d-4e15-964f-104981510af6";
+const sourceVideoId = "407209b8-2f9d-4aaf-9fab-b8e1484194a9";
 
 async function fixture() {
   const database = createMemoryRepositoryDatabase();
@@ -76,7 +76,13 @@ async function fixture() {
         result:
           input.func.name === "prepareFlowClipDownloadInPage" &&
           input.args[4] === true
-            ? { status: "identity", assetId }
+            ? {
+                status: "source_video_identity",
+                sourceVideoId,
+                identitySource: "detail_video_src",
+                video: { width: 1280, height: 720, duration: 8.042667 },
+                preview: { protocol: "https:", pathType: "asb", loaded: true, width: 512, height: 288 },
+              }
             : input.func.name === "inspectCurrentFlowClipInPage"
               ? {
                   projectId,
@@ -84,7 +90,7 @@ async function fixture() {
                   title: "make it",
                   thumbnail: { available: true },
                 }
-              : { status: "ready", assetId, x: 50, y: 60 },
+              : { status: "ready", sourceVideoId, x: 50, y: 60 },
       }];
     },
   );
@@ -183,7 +189,7 @@ describe("dashboard initiated Flow download", () => {
     f.events[0]!({ tabId: 7 }, "Page.downloadWillBegin", {
       frameId: "root",
       url: "blob:https://flow.google.com/changed-context",
-      suggestedFilename: "make_it_d8d91f05_1080p.mp4",
+      suggestedFilename: "make_it_407209b8_1080p.mp4",
     });
     expect(await f.manager.get()).toMatchObject({
       status: "interrupted",
@@ -208,8 +214,8 @@ describe("dashboard initiated Flow download", () => {
     expect(f.executeScript.mock.calls.map((call) => call[0].args)).toEqual([
       [projectId, clipId, null, true],
       [],
-      [projectId, clipId, assetId, false],
-      [projectId, clipId, assetId, false],
+      [projectId, clipId, sourceVideoId, false],
+      [projectId, clipId, sourceVideoId, false],
     ]);
     await expect(f.manager.startClipDownload(f.row.id)).rejects.toThrow(
       "flow_diagnostic_already_active",
@@ -226,12 +232,12 @@ describe("dashboard initiated Flow download", () => {
     f.events[0]!({ tabId: 7 }, "Page.downloadWillBegin", {
       frameId: "root",
       url,
-      suggestedFilename: "make_it_d8d91f05_1080p.mp4",
+      suggestedFilename: "make_it_407209b8_1080p.mp4",
     });
     f.created[0]!({
       id: 101,
       state: "in_progress",
-      filename: "make_it_d8d91f05_1080p.mp4",
+      filename: "make_it_407209b8_1080p.mp4",
       url,
     });
     expect(await f.manager.get()).toMatchObject({
@@ -253,7 +259,7 @@ describe("dashboard initiated Flow download", () => {
       association: "unverified",
       detailFileResolutionStatus: "resolved",
     });
-    expect(JSON.stringify(f.storage)).not.toContain(assetId);
+    expect(JSON.stringify(f.storage)).not.toContain(sourceVideoId);
     expect(JSON.stringify(f.storage)).not.toContain(url);
     f.manager.dispose();
   });

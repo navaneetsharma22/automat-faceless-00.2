@@ -20,6 +20,8 @@ export type FlowClipImportRecord = {
   galleryIdentityEvidence?: "same_card_detail_link" | "detail_selected_asset_match";
   detailSelectedAssetId?: string;
   detailIdentityEvidence?: "selected_asset_uuid" | "route_only_preview";
+  sourceVideoId?: string;
+  sourceVideoIdentitySource?: "detail_video_src";
   thumbnail: FlowClipThumbnailMetadata;
   importedAt: number;
   updatedAt: number;
@@ -45,6 +47,8 @@ export const FlowClipImportRecordSchema: z.ZodType<FlowClipImportRecord> = z
     detailIdentityEvidence: z
       .enum(["selected_asset_uuid", "route_only_preview"])
       .optional(),
+    sourceVideoId: z.string().uuid().optional(),
+    sourceVideoIdentitySource: z.literal("detail_video_src").optional(),
     thumbnail: FlowClipThumbnailMetadataSchema,
     importedAt: z.number().int().nonnegative(),
     updatedAt: z.number().int().nonnegative(),
@@ -69,6 +73,7 @@ export const FlowClipImportRecordSchema: z.ZodType<FlowClipImportRecord> = z
       (record.galleryAssetId === undefined &&
         record.galleryIdentityEvidence === undefined &&
         (record.detailSelectedAssetId !== undefined ||
+          record.sourceVideoId !== undefined ||
           record.detailIdentityEvidence === "route_only_preview")),
     { message: "native_gallery_import_must_not_claim_source_asset_equality" },
   )
@@ -76,6 +81,8 @@ export const FlowClipImportRecordSchema: z.ZodType<FlowClipImportRecord> = z
     (record) =>
       record.detailIdentityEvidence !== "route_only_preview" ||
       (record.detailSelectedAssetId === undefined &&
+        record.sourceVideoId === undefined &&
+        record.sourceVideoIdentitySource === undefined &&
         record.galleryAssetId === undefined &&
         record.galleryIdentityEvidence === undefined),
     { message: "route_only_import_must_not_claim_asset_identity" },
@@ -85,6 +92,19 @@ export const FlowClipImportRecordSchema: z.ZodType<FlowClipImportRecord> = z
       record.detailIdentityEvidence !== "selected_asset_uuid" ||
       record.detailSelectedAssetId !== undefined,
     { message: "selected_asset_evidence_requires_asset_id" },
+  )
+  .refine(
+    (record) =>
+      (record.sourceVideoId === undefined) ===
+      (record.sourceVideoIdentitySource === undefined),
+    { message: "source_video_identity_evidence_must_be_paired" },
+  )
+  .refine(
+    (record) =>
+      record.galleryIdentityEvidence !== "detail_selected_asset_match" ||
+      record.sourceVideoId === undefined ||
+      record.sourceVideoId === record.galleryAssetId,
+    { message: "selected_detail_video_must_match_gallery_asset" },
   )
   .refine(
     (record) =>

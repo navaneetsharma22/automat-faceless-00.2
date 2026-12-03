@@ -1337,3 +1337,27 @@ The interrupted draft accepted `/asb/` from any HTTPS hostname. This was narrowe
 ### Remaining evidence / live gate
 
 No actual selected-detail video media ID or authoritative association field was found in current repository evidence. To resolve that level, inspect the live selected item in its exact project, document, and clip route and record (1) the full thumbnail hostname and (2) any native detail metadata/DOM attribute that actually contains the video/media asset ID and proves its association with that selected clip. Do not use the preview URL, ASB token, thumbnail fingerprint, title, or rail position as a substitute. Until that evidence is available, the import is route-verified only and download/output provenance remains unverified. No menu/quality action, upscale, download, Generate, or provider mutation occurred.
+
+## Flow Downloads detail player source identity - 2 December 2026
+
+### User-supplied live evidence
+
+The selected Flow detail page probe reports exactly one selected rail button containing one loaded image. Its source is HTTPS `flow.google.com` with an `/asb/` pathname, zero UUIDs, and natural dimensions 512 x 288. This URL is preview evidence only. The same probe reports exactly one visible video with an HTTPS `flow-content.google` source, one UUID in its pathname (`407209b8-2f9d-4aaf-9fab-b8e1484194a9`), dimensions 1280 x 720, and duration 8.042667 seconds. The UUID is treated as a source-media identity candidate, not a route clip ID or an upscaled/downloaded-output ID. This evidence was supplied by the user; live acceptance was not run by this implementation session.
+
+### Implementation and identity rules
+
+`prepareFlowClipDownloadInPage()` now reads the actual selected detail video player. It binds the result to the exact project and clip route and the unique selected rail item, requires one visible candidate main player after excluding repository-known Gallery/history/composer/reference surfaces, accepts only HTTPS sources on the existing media hosts, requires exactly one UUID in the pathname and loaded video metadata, and samples the same player/source and route again before returning. It does not assume a media pathname shape beyond the observed UUID, parse the preview URL for an asset ID, synthesize identity, or accept a signed preview URL/fingerprint as permanent identity.
+
+The returned `source_video_identity` records `sourceVideoId`, `identitySource: detail_video_src`, player dimensions/duration, and separate preview metadata. Import records persist `sourceVideoId` and its evidence independently of the route `clipId`. The background promotes route-only import evidence only after exact bound-document, project, metadata route, connection, and post-read route checks pass. Two same-title clips continue to key on distinct route clip IDs. Existing legacy identity parsing remains supported; new download-preparation points explicitly use `sourceVideoId`. A source identity does not verify the output file.
+
+### Offline verification
+
+- **9 focused Vitest files / 136 tests PASS.** Tests use the real serialized production reader with DOM fixtures for loaded ASB preview plus source player, two same-title clips with distinct routes and source IDs, multiple visible candidates, hidden/known unrelated video surfaces, missing/loading and unsupported sources, multiple/no UUIDs, source/route changes during inspection, wrong project, and duplicate-free reimport. Existing Flow download identity regressions also pass.
+- Typecheck (`npm run typecheck`): **PASS**.
+- Scoped ESLint: **PASS**.
+- Scoped `git diff --check`: **PASS**.
+- Production package: **PASS**, build ID `automat-faceless-0.1.0-mx66p59r`; 8 JavaScript bundles validated. Existing chunk-size and connector inline-dynamic-import advisories remain.
+
+### Remaining live checks
+
+Live acceptance is **NOT_RUN**. No actual Flow import/reimport was performed with the built extension, and no live menu/quality click, upscale, download, or Generate action occurred. Verify the built extension against the intended project/document and confirm the persisted route/source identities. Downloaded-output provenance remains unresolved and must not be inferred from the source-video UUID.
