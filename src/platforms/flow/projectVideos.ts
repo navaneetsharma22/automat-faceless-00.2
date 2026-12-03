@@ -35,6 +35,18 @@ export const FlowProjectVideoCardSchema = z
   })
   .strict();
 
+export const FlowProjectVideosStaleReasonSchema = z.enum([
+  "candidate_not_reacquired",
+  "token_missing_or_obsolete",
+  "owner_detached_or_recycled",
+  "registry_generation_changed",
+  "observation_changed",
+]);
+
+export type FlowProjectVideosStaleReason = z.infer<
+  typeof FlowProjectVideosStaleReasonSchema
+>;
+
 export const FlowProjectVideosPageResultSchema = z
   .object({
     status: z.enum(["ready", "blocked", "opened", "route"]),
@@ -59,6 +71,7 @@ export const FlowProjectVideosPageResultSchema = z
         "native_binding_stale",
       ])
       .optional(),
+    staleReason: FlowProjectVideosStaleReasonSchema.optional(),
     projectId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
     cards: z.array(FlowProjectVideoCardSchema).max(200),
     cardsCapped: z.boolean(),
@@ -99,7 +112,7 @@ export const FlowProjectVideosImportProgressSchema = z
     /** Additional sightings of already counted traversal candidates. */
     repeatedDiscoveries: z.number().int().nonnegative().max(100_000).optional(),
     /** Number of fresh-owner open dispatches attempted during this run. */
-    openAttempts: z.number().int().nonnegative().max(200).optional(),
+    openAttempts: z.number().int().nonnegative().max(2000).optional(),
     imported: z.number().int().nonnegative().max(200),
     alreadyPresent: z.number().int().nonnegative().max(200),
     routeOnlyCount: z.number().int().nonnegative().max(200).optional(),
@@ -142,6 +155,7 @@ export const FlowProjectVideosImportProgressSchema = z
       "final_coverage_validation",
     ]).optional(),
     stopReason: z.string().regex(/^[a-z0-9_]{1,64}$/).optional(),
+    staleReason: FlowProjectVideosStaleReasonSchema.optional(),
     pendingCandidates: z.number().int().nonnegative().max(200).optional(),
     failureReason: z
       .enum([
@@ -220,9 +234,11 @@ export async function inspectFlowProjectVideosInPage(input: {
   const blocked = (
     reason: NonNullable<FlowProjectVideosPageResult["reason"]>,
     cards: FlowProjectVideoCard[] = [],
+    staleReason?: FlowProjectVideosStaleReason,
   ) => ({
     status: "blocked",
     reason,
+    ...(staleReason ? { staleReason } : {}),
     projectId: input.projectId,
     cards: cards.slice(0, 200),
     cardsCapped: cards.length > 200,
@@ -402,6 +418,11 @@ export async function inspectFlowProjectVideosInPage(input: {
     __automatFlowNativeCardBindings?: NativeBindingRegistry;
   };
   let nativeBindings = isolatedGlobal.__automatFlowNativeCardBindings;
+  const registryResetFromScopeChange = Boolean(
+    expectedBindingScope &&
+      nativeBindings &&
+      nativeBindings.scope !== expectedBindingScope,
+  );
   if (
     !expectedBindingScope ||
     !nativeBindings ||
@@ -567,9 +588,12 @@ export async function inspectFlowProjectVideosInPage(input: {
         const isGenericSegment = (segment: string) =>
           /^(?:media|video|image|thumbnail|thumb|placeholder|preview|default|sample|asset|unknown|null|undefined|[01])(?:[-_]?\d*)?$/i.test(segment);
         if (pathSegments.length < 2 || pathSegments.every(isGenericSegment)) return [];
-        // Query strings are intentionally excluded. They may be signed or vary
-        // per request and cannot distinguish Gallery owners.
-        return [`${url.origin}${url.pathname}`];
+        // Canonicalize same-origin /asb/<token>[=s...] preview sizing/account
+        // variants strictly for intra-window traversal handles; query strings are omitted.
+        const asbMatch = url.hostname === "flow.google.com"
+          ? /^\/(?:u\/\d+\/)?asb\/([A-Za-z0-9_-]{1,2048})(?:=[^/?#]+)?$/.exec(url.pathname)
+          : null;
+        return [asbMatch ? `${url.origin}/asb/${asbMatch[1]}` : `${url.origin}${url.pathname}`];
       } catch {
         return [];
       }
@@ -785,11 +809,51 @@ export async function inspectFlowProjectVideosInPage(input: {
         : !input.assetId || !uuidPattern.test(input.assetId)
     )
       return blocked("asset_identity_missing", snapshots);
+    const bindingsForOpen = nativeBindings;
+    const ownerAttached = (owner: Element | undefined) =>
+      Boolean(
+        owner &&
+          owner.isConnected &&
+          project.contains(owner) &&
+          observedVideoCardOwner(owner) &&
+          findCard(owner) === owner,
+      );
+    const classifyStale = (
+      token: string | undefined,
+      owner: Element | undefined,
+      currentRegistry: NativeBindingRegistry | undefined,
+    ): FlowProjectVideosStaleReason => {
+      if (
+        registryResetFromScopeChange ||
+        !bindingsForOpen ||
+        !expectedBindingScope ||
+        bindingsForOpen.scope !== expectedBindingScope ||
+        !currentRegistry ||
+        currentRegistry.scope !== expectedBindingScope ||
+        currentRegistry.generation !== bindingsForOpen.generation
+      )
+        return "registry_generation_changed";
+      if (!token || !owner) return "token_missing_or_obsolete";
+      if (!ownerAttached(owner)) return "owner_detached_or_recycled";
+      if (currentRegistry.byToken.get(token) !== owner)
+        return "owner_detached_or_recycled";
+      return "token_missing_or_obsolete";
+    };
     const matches = snapshots.filter((card) => nativeNavigation
       ? card.nativeCardToken === input.nativeCardToken
       : card.assetId === input.assetId);
     if (!matches.length)
-      return blocked(nativeNavigation ? "native_binding_stale" : "card_missing", snapshots);
+      return blocked(
+        nativeNavigation ? "native_binding_stale" : "card_missing",
+        snapshots,
+        nativeNavigation
+          ? classifyStale(
+              input.nativeCardToken,
+              bindingsForOpen?.byToken.get(input.nativeCardToken!),
+              nativeBindings,
+            )
+          : undefined,
+      );
     if (matches.length !== 1)
       return blocked("card_ambiguous", snapshots);
     let card = matches[0]!;
@@ -800,7 +864,7 @@ export async function inspectFlowProjectVideosInPage(input: {
         : !input.allowCurrentOwnerWithoutFingerprint ||
           card.traversalEvidenceStatus !== input.expectedTraversalEvidenceStatus)
     )
-      return blocked("native_binding_stale", snapshots);
+      return blocked("native_binding_stale", snapshots, "observation_changed");
     if (card.routeStatus === "ambiguous")
       return blocked("route_ambiguous", snapshots);
     if (card.routeStatus === "mismatch")
@@ -814,52 +878,56 @@ export async function inspectFlowProjectVideosInPage(input: {
         scroll: scrollState,
         card,
       };
-    const bindingsForOpen = nativeBindings;
-    let boundOwner: Element | undefined;
-    if (
+    const boundOwner =
       nativeNavigation &&
       bindingsForOpen &&
       bindingsForOpen.scope === expectedBindingScope
-    )
-      boundOwner = bindingsForOpen.byToken.get(input.nativeCardToken!);
-    if (
-      nativeNavigation &&
-      (!boundOwner ||
-        !boundOwner.isConnected ||
-        !project.contains(boundOwner) ||
-        !observedVideoCardOwner(boundOwner) ||
-        findCard(boundOwner) !== boundOwner)
-    )
-      return blocked("native_binding_stale", snapshots);
+        ? bindingsForOpen.byToken.get(input.nativeCardToken!)
+        : undefined;
+    if (nativeNavigation && !ownerAttached(boundOwner))
+      return blocked(
+        "native_binding_stale",
+        snapshots,
+        classifyStale(input.nativeCardToken, boundOwner, bindingsForOpen),
+      );
     let cardElement = nativeNavigation
       ? boundOwner!
       : cards[snapshots.indexOf(card)]!;
     if (observedVideoCardOwner(cardElement)) {
-      if (
-        nativeNavigation &&
-        (!cardElement.isConnected ||
-          !project.contains(cardElement) ||
-          findCard(cardElement) !== cardElement)
-      )
-        return blocked("native_binding_stale", snapshots);
+      if (nativeNavigation && !ownerAttached(cardElement))
+        return blocked(
+          "native_binding_stale",
+          snapshots,
+          classifyStale(input.nativeCardToken, cardElement, bindingsForOpen),
+        );
       if (nativeNavigation) {
         // Re-read media immediately before the one click. A still-connected
         // virtual-scroll owner may have been recycled after its snapshot.
         const current = await readCard(cardElement);
         const currentBindings = nativeBindings;
+        const observationMatches = input.expectedObservationFingerprint
+          ? current.observationFingerprint === input.expectedObservationFingerprint
+          : Boolean(
+              input.allowCurrentOwnerWithoutFingerprint &&
+                current.traversalEvidenceStatus === input.expectedTraversalEvidenceStatus,
+            );
         if (
-          !cardElement.isConnected ||
-          !project.contains(cardElement) ||
-          findCard(cardElement) !== cardElement ||
+          !ownerAttached(cardElement) ||
+          currentBindings?.generation !== bindingsForOpen?.generation ||
+          !observationMatches ||
           current.nativeCardToken !== input.nativeCardToken ||
-          (input.expectedObservationFingerprint
-            ? current.observationFingerprint !== input.expectedObservationFingerprint
-            : !input.allowCurrentOwnerWithoutFingerprint ||
-              current.traversalEvidenceStatus !== input.expectedTraversalEvidenceStatus) ||
-          currentBindings?.byToken.get(input.nativeCardToken!) !== cardElement ||
-          currentBindings.generation !== bindingsForOpen?.generation
-        )
-          return blocked("native_binding_stale", snapshots);
+          currentBindings?.byToken.get(input.nativeCardToken!) !== cardElement
+        ) {
+          const reasonDetail: FlowProjectVideosStaleReason =
+            !ownerAttached(cardElement)
+              ? "owner_detached_or_recycled"
+              : currentBindings?.generation !== bindingsForOpen?.generation
+                ? "registry_generation_changed"
+                : !observationMatches
+                  ? "observation_changed"
+                  : "token_missing_or_obsolete";
+          return blocked("native_binding_stale", snapshots, reasonDetail);
+        }
       }
       let clickTarget: HTMLElement;
       if (nativeNavigation) {
@@ -880,37 +948,62 @@ export async function inspectFlowProjectVideosInPage(input: {
 
           // Scrolling can recycle virtualized Gallery owners. Reacquire the
           // exact traversal fingerprint and use its fresh token for the click.
-          const freshOwners = [
-            ...project.querySelectorAll('flow-grid-tile-container[role="group"]'),
-          ].filter(observedVideoCardOwner);
-          const freshCards = await Promise.all(freshOwners.map(readCard));
-          const freshMatches = freshCards
-            .map((freshCard, index) => ({ freshCard, owner: freshOwners[index]! }))
-            .filter(({ freshCard }) => freshCard.observationFingerprint === input.expectedObservationFingerprint);
+          const readFreshMatches = async () => {
+            const owners = [
+              ...project.querySelectorAll('flow-grid-tile-container[role="group"]'),
+            ].filter(observedVideoCardOwner);
+            const read = await Promise.all(owners.map(readCard));
+            return {
+              cards: read,
+              matches: read
+                .map((freshCard, index) => ({ freshCard, owner: owners[index]! }))
+                .filter(({ freshCard }) => freshCard.observationFingerprint === input.expectedObservationFingerprint),
+            };
+          };
+          let fresh = await readFreshMatches();
+          if (!fresh.matches.length) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 50));
+            fresh = await readFreshMatches();
+          }
+          const freshCards = fresh.cards;
+          const freshMatches = fresh.matches;
           if (freshMatches.length > 1)
             return blocked("native_traversal_ambiguous", freshCards);
           if (!freshMatches.length)
-            return blocked("native_card_reacquire_missing", freshCards);
+            return blocked("native_card_reacquire_missing", freshCards, "candidate_not_reacquired");
           card = freshMatches[0]!.freshCard;
           cardElement = freshMatches[0]!.owner;
           const freshToken = card.nativeCardToken;
           const currentBindings = nativeBindings;
-          if (!freshToken || !currentBindings || !cardElement.isConnected || !project.contains(cardElement) ||
-            findCard(cardElement) !== cardElement ||
+          if (!freshToken || !currentBindings || !ownerAttached(cardElement) ||
             currentBindings.scope !== expectedBindingScope ||
             currentBindings.byToken.get(freshToken) !== cardElement ||
             currentBindings.generation !== bindingsForOpen?.generation)
-            return blocked("native_binding_stale", freshCards);
+            return blocked(
+              "native_binding_stale",
+              freshCards,
+              classifyStale(freshToken, cardElement, currentBindings),
+            );
 
           const immediatelyCurrent = await readCard(cardElement);
           const immediateBindings = nativeBindings;
-          if (!cardElement.isConnected || !project.contains(cardElement) ||
-            findCard(cardElement) !== cardElement ||
+          const immediateObservationOk =
+            immediatelyCurrent.observationFingerprint === input.expectedObservationFingerprint;
+          if (!ownerAttached(cardElement) ||
             immediatelyCurrent.nativeCardToken !== freshToken ||
-            immediatelyCurrent.observationFingerprint !== input.expectedObservationFingerprint ||
+            !immediateObservationOk ||
             !immediateBindings || immediateBindings.byToken.get(freshToken) !== cardElement ||
-            immediateBindings.generation !== bindingsForOpen?.generation)
-            return blocked("native_binding_stale", freshCards);
+            immediateBindings.generation !== bindingsForOpen?.generation) {
+            const immediateDetail: FlowProjectVideosStaleReason =
+              !ownerAttached(cardElement)
+                ? "owner_detached_or_recycled"
+                : immediateBindings?.generation !== bindingsForOpen?.generation
+                  ? "registry_generation_changed"
+                  : !immediateObservationOk
+                    ? "observation_changed"
+                    : "token_missing_or_obsolete";
+            return blocked("native_binding_stale", freshCards, immediateDetail);
+          }
           card = immediatelyCurrent;
           hitTest = safeCardClickTarget(cardElement);
         }

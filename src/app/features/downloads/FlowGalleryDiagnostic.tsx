@@ -1262,7 +1262,9 @@ export function FlowClipDownloads({
           </p>
           {galleryImport.stopStage ? (
             <p className={styles.clipMessage}>
-              Stopped at {galleryImport.stopStage.replaceAll("_", " ")}: {galleryImport.stopReason ?? "stage failed"} · Last completed {galleryImport.lastCompletedStage?.replaceAll("_", " ") ?? "none"} · Pending candidates {galleryImport.pendingCandidates ?? 0}.
+              Stopped at {galleryImport.stopStage.replaceAll("_", " ")}: {galleryImport.stopReason ?? "stage failed"}
+              {galleryImport.staleReason ? ` (${galleryImport.staleReason.replaceAll("_", " ")})` : null}
+              {" "}· Last completed {galleryImport.lastCompletedStage?.replaceAll("_", " ") ?? "none"} · Pending candidates {galleryImport.pendingCandidates ?? 0}.
             </p>
           ) : null}
           {galleryImport.scope === "one_card_check" ? (

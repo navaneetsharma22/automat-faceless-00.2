@@ -475,8 +475,12 @@ describe("Flow project Videos gallery adapter", () => {
       scanId,
       documentId,
       nativeCardToken: staleToken,
-    }) as { status: string; reason?: string };
-    expect(result).toMatchObject({ status: "blocked", reason: "native_binding_stale" });
+    }) as { status: string; reason?: string; staleReason?: string };
+    expect(result).toMatchObject({
+      status: "blocked",
+      reason: "native_binding_stale",
+      staleReason: "owner_detached_or_recycled",
+    });
     expect(clickFirst).not.toHaveBeenCalled();
     expect(clickSecond).not.toHaveBeenCalled();
   });
@@ -500,8 +504,12 @@ describe("Flow project Videos gallery adapter", () => {
       scanId: "90000000-0000-4000-8000-000000000003",
       documentId: "flow-document-two",
       nativeCardToken: snapshot.cards[0]?.nativeCardToken,
-    }) as { status: string; reason?: string };
-    expect(result).toMatchObject({ status: "blocked", reason: "native_binding_stale" });
+    }) as { status: string; reason?: string; staleReason?: string };
+    expect(result).toMatchObject({
+      status: "blocked",
+      reason: "native_binding_stale",
+      staleReason: "registry_generation_changed",
+    });
     expect(click).not.toHaveBeenCalled();
   });
 
@@ -523,11 +531,15 @@ describe("Flow project Videos gallery adapter", () => {
       action: "open",
       nativeCardToken: old.nativeCardToken,
       expectedObservationFingerprint: old.observationFingerprint,
-    }) as { status: string; reason?: string };
+    }) as { status: string; reason?: string; staleReason?: string };
     const after = await inspectFlowProjectVideosInPage({ ...scope, action: "snapshot" }) as {
       cards: Array<{ nativeCardToken?: string }>;
     };
-    expect(stale).toMatchObject({ status: "blocked", reason: "native_binding_stale" });
+    expect(stale).toMatchObject({
+      status: "blocked",
+      reason: "native_binding_stale",
+      staleReason: "token_missing_or_obsolete",
+    });
     expect(after.cards[0]?.nativeCardToken).not.toBe(old.nativeCardToken);
     expect(click).not.toHaveBeenCalled();
   });
@@ -550,8 +562,12 @@ describe("Flow project Videos gallery adapter", () => {
       action: "open",
       nativeCardToken: snapshot.cards[0]?.nativeCardToken,
       expectedObservationFingerprint: snapshot.cards[0]?.observationFingerprint,
-    }) as { status: string; reason?: string };
-    expect(result).toMatchObject({ status: "blocked", reason: "native_binding_stale" });
+    }) as { status: string; reason?: string; staleReason?: string };
+    expect(result).toMatchObject({
+      status: "blocked",
+      reason: "native_binding_stale",
+      staleReason: "observation_changed",
+    });
     expect(owner.isConnected).toBe(true);
     expect(click).not.toHaveBeenCalled();
   });

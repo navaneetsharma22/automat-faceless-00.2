@@ -188,19 +188,33 @@ describe("Flow clip download preparation", () => {
     ).toMatchObject({ status: "blocked", reason: "flow_clip_detail_video_ambiguous" });
   });
 
-  it("keeps missing and loading player sources at route-only evidence", async () => {
+  it("keeps missing and loading player sources at route-only evidence and reads unique <source> children", async () => {
     page();
     const video = document.querySelector("video")!;
     video.removeAttribute("src");
     expect(
       await prepareFlowClipDownloadInPage(project, clip, null, false, true),
-    ).toMatchObject({ status: "route_only", clipId: clip });
+    ).toMatchObject({ status: "route_only", clipId: clip, playerState: "source_missing" });
 
     video.setAttribute("src", `https://flow-content.google/video/${sourceVideoId}`);
     Object.defineProperty(video, "readyState", { configurable: true, value: 0 });
     expect(
       await prepareFlowClipDownloadInPage(project, clip, null, false, true),
-    ).toMatchObject({ status: "route_only", clipId: clip });
+    ).toMatchObject({ status: "route_only", clipId: clip, playerState: "metadata_loading" });
+
+    video.removeAttribute("src");
+    const source = document.createElement("source");
+    source.setAttribute("src", `https://flow-content.google/video/${sourceVideoId}`);
+    video.append(source);
+    Object.defineProperty(video, "readyState", { configurable: true, value: 1 });
+    expect(
+      await prepareFlowClipDownloadInPage(project, clip, null, false, true),
+    ).toMatchObject({ status: "source_video_identity", sourceVideoId, identitySource: "detail_video_src" });
+
+    video.remove();
+    expect(
+      await prepareFlowClipDownloadInPage(project, clip, null, false, true),
+    ).toMatchObject({ status: "route_only", clipId: clip, playerState: "absent" });
   });
 
   it.each([

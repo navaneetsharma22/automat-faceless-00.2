@@ -10,18 +10,25 @@ import { BUILD_ID, PROTOCOL_VERSION } from "../../src/shared/buildInfo";
 import { createMemoryRepositoryDatabase } from "../unit/repositoryTestSupport";
 
 const projectId = "project-test";
-const clips = [
+const allClips = [
   "c2989a6e-7cae-4cbf-84f2-51a44ddfd1fa",
   "bbc2bc82-eccc-4cbe-b3bd-2c8ee2fbd7fa",
   "d2f99702-57ad-4c5e-a5fc-49293d51b112",
+  "e3f99702-57ad-4c5e-a5fc-49293d51b113",
+  "f4f99702-57ad-4c5e-a5fc-49293d51b114",
 ];
-const selectedAssets = [
+const clips = allClips.slice(0, 3);
+const allSelectedAssets = [
   "5e7f2082-a8e1-4dad-84d4-b40aef14a122",
   "115bb802-8cc2-4b70-8d4e-e58449125f00",
   "716cab29-f2d8-4f4b-8a77-f325b9c883bf",
+  "816cab29-f2d8-4f4b-8a77-f325b9c883c0",
+  "916cab29-f2d8-4f4b-8a77-f325b9c883c1",
 ];
+const selectedAssets = allSelectedAssets.slice(0, 3);
 
 function createTraversalHarness(options: {
+  clipCount?: number;
   replaceDocumentOnRestore?: boolean;
   mutateAfterFirstRestore?: boolean;
   changeFinalInventory?: boolean;
@@ -44,19 +51,27 @@ function createTraversalHarness(options: {
   useRealDetailReader?: boolean;
   detailThumbnailUrlForIndex?: (index: number) => string;
   detailVideoUrlForIndex?: (index: number) => string;
+  detailVideoReadyAfterReads?: number;
   detailImageNaturalDimensions?: { width: number; height: number };
   detailUrlOverride?: (clipUrl: string) => string;
+  recycleOwnerBeforeOpenOnce?: boolean;
+  alwaysRecycleOwnerBeforeOpenAfterCount?: number;
+  removeCandidateAfterImportedCount?: number;
   cardTitle?: string;
   scrollDoesNotMove?: boolean;
   offscreenCardIndex?: number;
   obscureAfterScroll?: boolean;
   duplicateAfterScroll?: boolean;
 } = {}) {
+  const activeClipCount = options.clipCount ?? 3;
   const replaceDocumentOnRestore = options.replaceDocumentOnRestore ?? true;
   let now = 100;
   let documentId = "gallery-doc-1";
   let galleryDocumentVersion = 1;
   let restoreCount = 0;
+  let recycleTriggeredCount = 0;
+  let totalOpenCalls = 0;
+  let removedForStop = false;
   let tabUrl = `https://flow.google.com/project/${projectId}`;
   const mediaOverrides = new Map<number, string>();
   const scrollIntoViewIndices: number[] = [];
@@ -95,7 +110,14 @@ function createTraversalHarness(options: {
     const project = page.window.document.querySelector("flow-project-page")!;
     Object.defineProperties(project, {
       clientHeight: { configurable: true, value: options.nonOverflowingTwoClips ? 800 : 500 },
-      scrollHeight: { configurable: true, value: options.missingScrollContainer ? 500 : options.nonOverflowingTwoClips ? 800 : 1400 },
+      scrollHeight: {
+        configurable: true,
+        value: options.missingScrollContainer
+          ? 500
+          : options.nonOverflowingTwoClips
+            ? 800
+            : Math.max(1400, (activeClipCount - 1) * 375 + 500),
+      },
     });
     if (options.scrollDoesNotMove)
       Object.defineProperty(project, "scrollTop", {
@@ -111,15 +133,16 @@ function createTraversalHarness(options: {
         return [...gallery.querySelectorAll("flow-grid-tile-container")];
       forceGalleryRerender = false;
       lastRenderedTop = top;
-      const first = top >= 750 ? 2 : top >= 375 ? 1 : 0;
+      const first = Math.min(activeClipCount - 1, Math.floor(Math.max(0, top) / 375));
       const indices = options.nonOverflowingTwoClips ? [0, 1] : [first];
-      if (!options.nonOverflowingTwoClips && first < 2) indices.push(first + 1);
+      if (!options.nonOverflowingTwoClips && first < activeClipCount - 1) indices.push(first + 1);
       if (options.duplicateAfterScroll && options.offscreenCardIndex !== undefined &&
         scrolledIntoViewIndices.has(options.offscreenCardIndex))
         indices.push(options.offscreenCardIndex);
       if (options.reorderAfterRestore && restoreCount > 0) indices.reverse();
+      const filteredIndices = removedForStop ? indices.filter((index) => index < 3) : indices;
       const host = options.flowOrigin ? "flow.google.com" : "flow-content.google";
-      gallery.innerHTML = indices.map((index) => {
+      gallery.innerHTML = filteredIndices.map((index) => {
         const defaultPath = options.sharedPlaceholder
           ? "media/placeholder"
           : options.queryOnlyCollision && index < 2
@@ -137,7 +160,7 @@ function createTraversalHarness(options: {
       const owners = [...gallery.querySelectorAll("flow-grid-tile-container")];
       for (const owner of owners) {
         const index = Number(owner.getAttribute("data-test-index"));
-        const left = index * 240;
+        const left = (index % 3) * 240;
         Object.defineProperty(owner, "getBoundingClientRect", { value: () => {
           const offscreen = index === options.offscreenCardIndex && !scrolledIntoViewIndices.has(index);
           const top = offscreen ? 900 : 100;
@@ -151,7 +174,7 @@ function createTraversalHarness(options: {
           renderWindow(project.scrollTop);
         } });
         owner.addEventListener("click", () => {
-          const clipId = clips[Number(owner.getAttribute("data-test-index"))]!;
+          const clipId = allClips[Number(owner.getAttribute("data-test-index"))]!;
           tabUrl = `https://flow.google.com/project/${projectId}/edit/${clipId}`;
           clickRoutes.push(tabUrl);
         });
@@ -279,9 +302,36 @@ function createTraversalHarness(options: {
                 const render = (dom.window as unknown as { __renderGalleryWindow: (top: number) => Element[] }).__renderGalleryWindow;
                 render(dom.window.document.querySelector("flow-project-page")!.scrollTop);
               }
-              if (input.action === "open") openResults.push({ input, boundDocument });
+              if (input.action === "open") {
+                openResults.push({ input, boundDocument });
+                totalOpenCalls += 1;
+                const shouldRecycle =
+                  (options.recycleOwnerBeforeOpenOnce && totalOpenCalls === 2) ||
+                  (options.alwaysRecycleOwnerBeforeOpenAfterCount !== undefined &&
+                    restoreCount >= options.alwaysRecycleOwnerBeforeOpenAfterCount);
+                if (shouldRecycle) {
+                  recycleTriggeredCount += 1;
+                  const gallery = dom.window.document.querySelector("flow-gallery");
+                  if (gallery) {
+                    const currentScrollTop = dom.window.document.querySelector("flow-project-page")?.scrollTop ?? 0;
+                    (dom.window as unknown as { __invalidateGalleryWindow: () => void }).__invalidateGalleryWindow();
+                    (dom.window as unknown as { __renderGalleryWindow: (top: number) => Element[] }).__renderGalleryWindow(currentScrollTop);
+                  }
+                }
+              }
               try {
                 let result = await pageReader!(input);
+                if (
+                  options.removeCandidateAfterImportedCount !== undefined &&
+                  restoreCount >= options.removeCandidateAfterImportedCount &&
+                  !removedForStop
+                ) {
+                  removedForStop = true;
+                  (dom.window as unknown as { __invalidateGalleryWindow: () => void }).__invalidateGalleryWindow();
+                  (dom.window as unknown as { __renderGalleryWindow: (top: number) => Element[] }).__renderGalleryWindow(
+                    dom.window.document.querySelector("flow-project-page")!.scrollTop,
+                  );
+                }
                 if (result && typeof result === "object" && "scroll" in result) {
                   const pageResult = result as { scroll: Record<string, unknown> };
                   if (options.missingScrollContainer && input.action === "snapshot")
@@ -309,14 +359,14 @@ function createTraversalHarness(options: {
                 throw error;
               }
             }
-            const clipIndex = clips.findIndex((clip) => tabUrl.endsWith(clip));
+            const clipIndex = allClips.findIndex((clip) => tabUrl.endsWith(clip));
             if (options.useRealDetailReader && (func === inspectCurrentFlowClipInPage || func === prepareFlowClipDownloadInPage)) {
               if (!cachedDetailDom || cachedDetailDom.url !== tabUrl) {
                 cachedDetailDom?.dom.window.close();
                 const title = options.cardTitle ?? "Same title";
                 const thumbUrl = options.detailThumbnailUrlForIndex
                   ? options.detailThumbnailUrlForIndex(clipIndex)
-                  : `https://storage.googleapis.com/flow-content.google/video/${selectedAssets[clipIndex]}_upsampled?Signature=detail-secret-${clipIndex}`;
+                  : `https://storage.googleapis.com/flow-content.google/video/${allSelectedAssets[clipIndex]}_upsampled?Signature=detail-secret-${clipIndex}`;
                 const detailPageUrl = options.detailUrlOverride
                   ? options.detailUrlOverride(tabUrl)
                   : tabUrl;
@@ -344,12 +394,14 @@ function createTraversalHarness(options: {
                   }
                 }
                 const detailVideo = detailDom.window.document.querySelector("video");
+                let detailAssetReadsForClip = 0;
                 if (detailVideo) {
+                  const readyAfter = options.detailVideoReadyAfterReads ?? 0;
                   Object.defineProperties(detailVideo, {
-                    readyState: { configurable: true, value: 1 },
-                    videoWidth: { configurable: true, value: 1280 },
-                    videoHeight: { configurable: true, value: 720 },
-                    duration: { configurable: true, value: 8.042667 },
+                    readyState: { configurable: true, get: () => (detailAssetReadsForClip >= readyAfter ? 1 : 0) },
+                    videoWidth: { configurable: true, get: () => (detailAssetReadsForClip >= readyAfter ? 1280 : 0) },
+                    videoHeight: { configurable: true, get: () => (detailAssetReadsForClip >= readyAfter ? 720 : 0) },
+                    duration: { configurable: true, get: () => (detailAssetReadsForClip >= readyAfter ? 8.042667 : Number.NaN) },
                   });
                 }
                 detailDom.window.HTMLElement.prototype.getBoundingClientRect = () =>
@@ -364,7 +416,11 @@ function createTraversalHarness(options: {
                   url: tabUrl,
                   dom: detailDom,
                   metadataReader: detailDom.window.eval(`(${inspectCurrentFlowClipInPage.toString()})`) as () => Promise<unknown>,
-                  assetReader: detailDom.window.eval(`(${prepareFlowClipDownloadInPage.toString()})`) as (...readerArgs: unknown[]) => Promise<unknown>,
+                  assetReader: (async (...readerArgs: unknown[]) => {
+                    detailAssetReadsForClip += 1;
+                    const fn = detailDom.window.eval(`(${prepareFlowClipDownloadInPage.toString()})`) as (...a: unknown[]) => Promise<unknown>;
+                    return fn(...readerArgs);
+                  }) as (...readerArgs: unknown[]) => Promise<unknown>,
                 };
               }
               if (func === inspectCurrentFlowClipInPage) {
@@ -376,11 +432,11 @@ function createTraversalHarness(options: {
             }
             if (func === inspectCurrentFlowClipInPage) {
               detailIdentityReads.push("metadata");
-              return [{ documentId: boundDocument, result: { projectId, clipId: clips[clipIndex], title: "Same title", thumbnail: { available: true, width: 320, height: 180 } } }];
+              return [{ documentId: boundDocument, result: { projectId, clipId: allClips[clipIndex], title: "Same title", thumbnail: { available: true, width: 320, height: 180 } } }];
             }
             if (func === prepareFlowClipDownloadInPage) {
               detailIdentityReads.push("selected_asset");
-              return [{ documentId: boundDocument, result: { status: "identity", assetId: selectedAssets[clipIndex] } }];
+              return [{ documentId: boundDocument, result: { status: "identity", assetId: allSelectedAssets[clipIndex] } }];
             }
             return [];
           },
@@ -398,6 +454,7 @@ function createTraversalHarness(options: {
       return {
         manager, repositories, pageReads, openResults, clickRoutes, detailIdentityReads, scrollIntoViewIndices,
         getDetailMenuClicks: () => detailMenuClicks,
+        getRecycleTriggeredCount: () => recycleTriggeredCount,
         getDetailRevalidationAttempts: () => detailRevalidationAttempts,
         getGalleryRevalidationAttempts: () => galleryRevalidationAttempts,
         changeMedia(index: number, value: string) {
@@ -1028,5 +1085,136 @@ describe("Flow Gallery traversal production integration", () => {
     expect(await repositories.listFlowClipImports()).toHaveLength(0);
     expect(getDetailMenuClicks()).toBe(0);
     harness.dispose();
+  }, 15_000);
+
+  it("traverses more than three same-title clips across document replacement, card recycling, and delayed detail video readiness with duplicate-free reimport", async () => {
+    const sourceVideoIds = [
+      "407209b8-2f9d-4aaf-9fab-b8e1484194a9",
+      "517209b8-2f9d-4aaf-9fab-b8e1484194aa",
+      "617209b8-2f9d-4aaf-9fab-b8e1484194ab",
+      "717209b8-2f9d-4aaf-9fab-b8e1484194ac",
+      "817209b8-2f9d-4aaf-9fab-b8e1484194ad",
+    ];
+    const harness = createTraversalHarness({
+      clipCount: 5,
+      flowOrigin: true,
+      replaceDocumentOnRestore: true,
+      reorderAfterRestore: true,
+      recycleOwnerBeforeOpenOnce: true,
+      useRealDetailReader: true,
+      cardTitle: "White serpent gliding in swamp",
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/opaque-preview-token-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${sourceVideoIds[index]}`,
+      detailVideoReadyAfterReads: 4,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const { manager, repositories, getDetailMenuClicks, getRecycleTriggeredCount } = await harness.setup();
+    await manager.startProjectVideoImport();
+    let progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 2000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+
+    expect(progress, JSON.stringify(progress)).toMatchObject({
+      status: "completed",
+      discovered: 5,
+      imported: 5,
+      alreadyPresent: 0,
+      unresolved: 0,
+      scanCompleteness: "complete",
+    });
+    expect(progress.routeOnlyCount).toBeUndefined();
+    expect(getRecycleTriggeredCount()).toBeGreaterThanOrEqual(1);
+    const rows = await repositories.listFlowClipImports();
+    expect(rows).toHaveLength(5);
+    expect(rows.map((row) => [row.clipId, row.sourceVideoId, row.sourceVideoIdentitySource])).toEqual(
+      allClips.map((clipId, index) => [clipId, sourceVideoIds[index], "detail_video_src"]),
+    );
+    expect(getDetailMenuClicks()).toBe(0);
+
+    await manager.startProjectVideoImport();
+    progress = await manager.getProjectVideoImport();
+    for (let index = 0; progress.status === "scanning" && index < 2000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      progress = await manager.getProjectVideoImport();
+    }
+    expect(progress).toMatchObject({
+      status: "completed",
+      discovered: 5,
+      imported: 0,
+      alreadyPresent: 5,
+      unresolved: 0,
+      scanCompleteness: "complete",
+    });
+    expect(await repositories.listFlowClipImports()).toHaveLength(5);
+    expect(getDetailMenuClicks()).toBe(0);
+    harness.dispose();
+  }, 15_000);
+
+  it("retains already-imported rows and pending work when stale owner recycling persists or candidate disappears after restore", async () => {
+    const staleHarness = createTraversalHarness({
+      clipCount: 5,
+      flowOrigin: true,
+      alwaysRecycleOwnerBeforeOpenAfterCount: 3,
+      useRealDetailReader: true,
+      cardTitle: "White serpent gliding in swamp",
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/opaque-preview-token-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${allSelectedAssets[index]}`,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const staleSetup = await staleHarness.setup();
+    await staleSetup.manager.startProjectVideoImport();
+    let staleProgress = await staleSetup.manager.getProjectVideoImport();
+    for (let index = 0; staleProgress.status === "scanning" && index < 2000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      staleProgress = await staleSetup.manager.getProjectVideoImport();
+    }
+    expect(staleProgress).toMatchObject({
+      status: "incomplete",
+      discovered: 5,
+      imported: 3,
+      alreadyPresent: 0,
+      unresolved: 0,
+      pendingCandidates: 2,
+      stopStage: "next_candidate_lookup",
+      stopReason: "native_binding_owner_detached",
+      staleReason: "owner_detached_or_recycled",
+    });
+    expect(await staleSetup.repositories.listFlowClipImports()).toHaveLength(3);
+    expect(staleSetup.getDetailMenuClicks()).toBe(0);
+    staleHarness.dispose();
+
+    const missingHarness = createTraversalHarness({
+      clipCount: 5,
+      flowOrigin: true,
+      removeCandidateAfterImportedCount: 3,
+      useRealDetailReader: true,
+      cardTitle: "White serpent gliding in swamp",
+      detailThumbnailUrlForIndex: (index) => `https://flow.google.com/asb/opaque-preview-token-${index}=s512`,
+      detailVideoUrlForIndex: (index) => `https://flow-content.google/video/${allSelectedAssets[index]}`,
+      detailImageNaturalDimensions: { width: 512, height: 288 },
+    });
+    const missingSetup = await missingHarness.setup();
+    await missingSetup.manager.startProjectVideoImport();
+    let missingProgress = await missingSetup.manager.getProjectVideoImport();
+    for (let index = 0; missingProgress.status === "scanning" && index < 2000; index += 1) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      missingProgress = await missingSetup.manager.getProjectVideoImport();
+    }
+    expect(missingProgress).toMatchObject({
+      status: "incomplete",
+      discovered: 5,
+      imported: 3,
+      alreadyPresent: 0,
+      unresolved: 0,
+      pendingCandidates: 2,
+      stopStage: "next_candidate_lookup",
+      stopReason: "native_card_reacquire_missing",
+      staleReason: "candidate_not_reacquired",
+    });
+    expect(await missingSetup.repositories.listFlowClipImports()).toHaveLength(3);
+    expect(missingSetup.getDetailMenuClicks()).toBe(0);
+    missingHarness.dispose();
   }, 15_000);
 });

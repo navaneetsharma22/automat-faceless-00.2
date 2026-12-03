@@ -35,6 +35,9 @@ export const FlowClipRouteIdentitySchema = z
   .object({
     status: z.literal("route_only"),
     clipId: z.string().uuid(),
+    playerState: z
+      .enum(["absent", "source_missing", "metadata_loading"])
+      .optional(),
     preview: z
       .object({
         protocol: z.literal("https:"),
@@ -118,6 +121,7 @@ export async function prepareFlowClipDownloadInPage(
     | {
         kind: "route_only";
         clipId: string;
+        playerState: "absent" | "source_missing" | "metadata_loading";
         selectedButton: HTMLButtonElement;
         thumbnail: HTMLImageElement;
         videoElement?: HTMLVideoElement;
@@ -213,9 +217,14 @@ export async function prepareFlowClipDownloadInPage(
         width: Math.max(0, Math.round(image.naturalWidth)),
         height: Math.max(0, Math.round(image.naturalHeight)),
       };
-      const routeOnly = (videoElement?: HTMLVideoElement, sourceUrl?: string) => ({
+      const routeOnly = (
+        playerState: "absent" | "source_missing" | "metadata_loading",
+        videoElement?: HTMLVideoElement,
+        sourceUrl?: string,
+      ) => ({
         kind: "route_only" as const,
         clipId: normalizedRouteClipId,
+        playerState,
         selectedButton,
         thumbnail: image,
         ...(videoElement ? { videoElement } : {}),
@@ -235,10 +244,19 @@ export async function prepareFlowClipDownloadInPage(
           reason: "flow_clip_detail_video_ambiguous",
         };
       const video = players[0];
-      if (!video) return routeOnly();
+      if (!video) return routeOnly("absent");
+      const sourceChildren = [
+        ...new Set(
+          [...video.querySelectorAll<HTMLSourceElement>("source")]
+            .map((element) => element.getAttribute("src")?.trim() ?? "")
+            .filter(Boolean),
+        ),
+      ];
       const rawVideoSource =
-        video.currentSrc?.trim() || video.getAttribute("src")?.trim() || "";
-      if (!rawVideoSource) return routeOnly(video);
+        video.currentSrc?.trim() ||
+        video.getAttribute("src")?.trim() ||
+        (sourceChildren.length === 1 ? sourceChildren[0]! : "");
+      if (!rawVideoSource) return routeOnly("source_missing", video);
       let videoUrl: URL;
       try {
         videoUrl = new URL(rawVideoSource);
@@ -295,7 +313,7 @@ export async function prepareFlowClipDownloadInPage(
         !Number.isFinite(duration) ||
         duration <= 0
       )
-        return routeOnly(video, rawVideoSource);
+        return routeOnly("metadata_loading", video, rawVideoSource);
       const sourceVideoId = sourceIds[0]!;
       return {
         kind: "source_video",
@@ -353,6 +371,7 @@ export async function prepareFlowClipDownloadInPage(
     return {
       status: "route_only",
       clipId: selected.clipId,
+      playerState: selected.playerState,
       preview: selected.preview,
     };
   }
