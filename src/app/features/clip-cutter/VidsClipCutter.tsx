@@ -106,7 +106,7 @@ export default function VidsClipCutter() {
   const [mode, setMode] = useState("fixed");
   const [fixedSeconds, setFixedSeconds] = useState("8");
   const [customText, setCustomText] = useState("7, 8, 9");
-  const [folderSavingAvailable] = useState(supportsFolderSaving);
+  const folderSavingAvailable = supportsFolderSaving();
   const [outputChoice, setOutputChoice] = useState<OutputFolderChoice>();
   const [manualFallback, setManualFallback] = useState(false);
   const [outputError, setOutputError] = useState<string>();
@@ -219,6 +219,10 @@ export default function VidsClipCutter() {
       setManualFallback(false);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
+      if (error instanceof DOMException && error.name === "NotAllowedError") {
+        setOutputError("Write permission was not granted for the selected folder.");
+        return;
+      }
       setOutputError(fileErrorMessage(error));
     }
   };
@@ -584,15 +588,16 @@ export default function VidsClipCutter() {
           </div>
         </div>
         <div className={styles.outputChoice}>
-          {folderSavingAvailable ? (
-            <Button
-              variant="secondary"
-              disabled={isRunning}
-              onClick={() => void selectFolder()}
-            >
-              {outputChoice ? `Folder: ${outputChoice.name}` : "Choose output folder"}
-            </Button>
-          ) : null}
+          <Button
+            variant="secondary"
+            disabled={isRunning || !folderSavingAvailable}
+            aria-describedby={folderSavingAvailable ? undefined : "cutter-folder-unavailable-reason"}
+            onClick={folderSavingAvailable ? () => void selectFolder() : undefined}
+          >
+            {folderSavingAvailable && outputChoice
+              ? `Folder: ${outputChoice.name}`
+              : "Choose output folder"}
+          </Button>
           <Button
             variant={manualFallback ? "primary" : "secondary"}
             disabled={isRunning}
@@ -601,12 +606,17 @@ export default function VidsClipCutter() {
             Use per-clip downloads
           </Button>
         </div>
+        {!folderSavingAvailable ? (
+          <p id="cutter-folder-unavailable-reason" className={styles.supportingText}>
+            Automatic folder saving is unavailable in this browser context because the directory picker (showDirectoryPicker) is unsupported here. Use per-clip downloads instead.
+          </p>
+        ) : null}
         {outputError ? (
           <div className={styles.outputChoice}>
             <Notice kind="error" urgent>{outputError}</Notice>
           </div>
         ) : null}
-        {outputChoice ? (
+        {folderSavingAvailable && outputChoice ? (
           <p className={styles.supportingText}>
             Clips will be written one at a time into the new folder {outputChoice.name}. Existing files are not overwritten.
           </p>
@@ -616,7 +626,9 @@ export default function VidsClipCutter() {
           </p>
         ) : (
           <p className={styles.supportingText}>
-            Choose a folder or explicitly select individual downloads before splitting.
+            {folderSavingAvailable
+              ? "Choose a folder or explicitly select individual downloads before splitting."
+              : "Select Use per-clip downloads before splitting."}
           </p>
         )}
         <div className={styles.actionRow}>
