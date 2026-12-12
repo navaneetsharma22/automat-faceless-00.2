@@ -219,6 +219,8 @@ const flowVideoQueue = createFlowVideoQueueHandler({
   generateOnce: (preparedBatchId, itemId) => flowVideoGenerate.generateOnce(preparedBatchId, itemId),
   inspectReferenceBytes: (preparedBatchId, itemId) =>
     flowVideoAttachment.inspectReferenceBytes(preparedBatchId, itemId),
+  captureUpdatedSameIdentityReferenceBytes: (confirmInput) =>
+    flowVideoAttachment.captureUpdatedSameIdentityReferenceBytes(confirmInput),
   revalidate: async (preparedBatchId) => {
     await connectionLifecycle.revalidate("Flow", false);
     const batch = await repositories.getPreparedVideoBatchById(preparedBatchId);
@@ -446,13 +448,15 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 chrome.tabs.onActivated.addListener(({ tabId }) => {
   void ensureVidsQueueReady().then(() => vidsVideoQueue.onTargetVisible(tabId)).catch(() => undefined);
+  void flowVideoQueueReady.then(() => flowVideoQueue.onTargetVisible(tabId)).catch(() => undefined);
 });
 chrome.windows.onFocusChanged.addListener((windowId) => {
   if (windowId === chrome.windows.WINDOW_ID_NONE) return;
-  void ensureVidsQueueReady().then(async () => {
-    const tabs = await chrome.tabs.query({ active: true, windowId });
-    const tab = tabs[0];
-    if (tab?.id !== undefined) await vidsVideoQueue.onTargetVisible(tab.id);
+  void chrome.tabs.query({ active: true, windowId }).then((tabs) => {
+    const tabId = tabs[0]?.id;
+    if (tabId === undefined) return;
+    void ensureVidsQueueReady().then(() => vidsVideoQueue.onTargetVisible(tabId)).catch(() => undefined);
+    void flowVideoQueueReady.then(() => flowVideoQueue.onTargetVisible(tabId)).catch(() => undefined);
   }).catch(() => undefined);
 });
 void timedQueueReady.catch(() => undefined);

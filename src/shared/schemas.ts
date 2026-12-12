@@ -1244,6 +1244,17 @@ export const AppRequestSchema = z.discriminatedUnion("type", [
     payload: z.object({ preparedBatchId: z.string().min(1).max(512), expectedRevision: z.number().int().nonnegative(), confirmSameAccount: z.boolean().optional() }).strict(),
   }),
   requestBase.extend({
+    type: z.literal("flow.videoQueue.confirmUpdatedReferenceAndResume"),
+    payload: z.object({
+      preparedBatchId: z.string().min(1).max(512),
+      expectedRevision: z.number().int().nonnegative(),
+      expectedReferenceId: z.string().uuid(),
+      expectedSavedSha256: z.string().regex(/^[0-9a-f]{64}$/),
+      expectedCandidateSha256: z.string().regex(/^[0-9a-f]{64}$/),
+      confirmSameAccount: z.boolean().optional(),
+    }).strict(),
+  }),
+  requestBase.extend({
     type: z.literal("flow.videoQueue.retryPreAddPickerFailure"),
     payload: z.object({ preparedBatchId: z.string().min(1).max(512), expectedRevision: z.number().int().nonnegative(), confirmSameAccount: z.boolean().optional() }).strict(),
   }),

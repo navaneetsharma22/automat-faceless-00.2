@@ -9,6 +9,7 @@ export type PreparedBatchReviewProps = {
   currentVideoSourceHash?: string;
   currentImageSourceBatchId?: string;
   onQueueCleared?: (batch: PreparedVideoBatchRecord) => void;
+  onPreparedBatchUpdated?: () => void | Promise<void>;
 };
 
 /** Routes each prepared batch to its platform-specific review and operation path. */

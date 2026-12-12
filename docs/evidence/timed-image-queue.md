@@ -576,3 +576,36 @@ The harness also ran its built-in scenarios 3–5 in this invocation; each passe
 The user supplied a Flow results screenshot and confirmed that all images in the Amazon batch for Shots 34–43 generated. This is recorded as **USER_REPORTED_LIVE_OUTCOME**. The exact installed build ID and queue ID are **UNVERIFIED**. The screenshot and confirmation do not establish ten durable dispatch receipts or measured receipt/activation timings; neither is inferred.
 
 This report is separate from the earlier user-confirmed live Shots 15–19 audit and from package `automat-faceless-0.1.0-mvx7eheq` synthetic installed-MV3 evidence. P06.4 acceptance remains incomplete and NOT_PASSED pending its specific per-item dispatch/deadline evidence. G-IMAGE-ONE/TWO/SCALE and P05 counting, attribution, and provider-result gates remain NOT_PASSED or deferred as previously recorded.
+
+## 10. Images Phase Backlog — Shot 1 Activation & Background-Tab Findings (12 December 2026)
+
+**Status:** `ANALYSIS_SAVED_FOR_IMAGES_PHASE` (zero source/test/build changes applied; deferred until after Phase 1 Flow Video queue completion).
+
+### 10.1 Observed Live Evidence (User Screenshots)
+
+- `media_1797066689312_33224ebe.png`: On `https://flow.google.com/project/ebd4f9a3-b343-4e15-a772-67571ea63287` (with `"Automat Faceless" started debugging this browser` active on an empty workspace), Shot 1's complete JSON prompt is pasted into the expanded composer (`Clear prompt` visible top-right, white `->` Generate button enabled bottom-right), yet no generation started.
+- `media_1797066685408_d1719f47.jpg`: Automat Faceless **Images** dashboard simultaneously shows `ACTIVE QUEUE: Waiting`, `Prompts sent: 1 / 3` (`Shot 1: Sent`), `Next prompt: Shot 2`, `Time until next prompt: 00:10`, while `Shot 2` and `Shot 3` remain `Pending`.
+- `media_1797066682733_222e245f.jpg`: After manual Generate click / subsequent shots, the same project renders `6` active placeholder tiles (`13%` / `26%`) with collapsed bottom `"What do you want to create?"` bar (`Nano Banana 2.1 x3`).
+- **User-reported pattern**:
+  1. Shot 1 frequently stays pasted inside the composer (marked `Sent` by the extension) without starting generation until manually clicked (sometimes starts automatically), whereas Shot 2 inserts and generates automatically without issue.
+  2. Switching away from the Flow screen to another browser tab stops/blocks the extension until the Flow tab stays open on screen.
+
+### 10.2 Code-Verified Root Causes
+
+1. **Shot 1 Composer Expansion Race + Pre-Click Background Tab + No Settled Coordinate / Hit-Test Verification**:
+   - `enterFlowPrompt` (`src/platforms/flow/promptEntry.ts`, `readStableEditor`, lines `686–750`) pastes via CDP `Input.insertText` and only checks `REQUIRED_STABLE_READS = 3` text reads at `40ms` (`~80–120ms`, capped at `1,500ms`) — confirming string text equality, not that the multi-line `flow-base-prompt-box` expand animation/layout shift has settled.
+   - Immediately afterward, `createFlowTimedQueueDispatcher` (`src/background/generationQueue.ts`, lines `399–505`) calls `inspectFlowImageButton` (`src/platforms/flow/images.ts`, lines `949–967`), which reads `button.getBoundingClientRect()` **once** without `scrollIntoView`, without coordinate stability re-polling, and without checking `document.elementFromPoint(x, y)` or foreground visibility.
+   - `authorizeActivation()` runs before `activateFlowImageGenerate` (`Input.dispatchMouseEvent` `mousePressed` + `mouseReleased`, with no preceding `mouseMoved`, `src/platforms/flow/images.ts`, lines `999–1048`), and `scheduler.ts` (`lines 289–315`) persists `Shot 1` as `Sent` (`providerOutcome: "unknown"`) once CDP returns without transport error — even if the Flow UI ignored the click on the shifting or unfocused/background composer.
+   - Because the user started the queue from the **Automat Faceless** dashboard tab (`d1719f47.jpg`), the Flow tab is initially in the background during Shot 1; once the user switches to Flow to click Generate manually for Shot 1, the Flow tab is foregrounded and initialized for Shot 2.
+
+2. **Why Switching Away From Flow Tab Blocks/Stops Automation**:
+   - **`requestAnimationFrame` hangs indefinitely in background tabs**: `flowImageRuntime` (`src/platforms/flow/images.ts`, lines `96` and `470`) and `references.ts` (`line 1926`) await `requestAnimationFrame(() => requestAnimationFrame(...))`, which Chromium suspends completely whenever `document.visibilityState === "hidden"`.
+   - **No background/visibility handling for Flow Images CDP input**: Unlike Vids (`chrome.tabs.onActivated` / `onFocusChanged` -> `vidsVideoQueue.onTargetVisible` in `src/background/index.ts`, lines `449–458`), Flow Images has no visibility/foreground handling when `enterFlowPrompt` (`this.focus(); document.activeElement === this`, `src/platforms/flow/promptEntry.ts`, line `386`) and `activateFlowImageGenerate` (`Input.dispatchMouseEvent`) run against an inactive/hidden tab.
+   - **Chrome MV3 30s Alarm Floor vs 20s Image Queue Interval**: `TIMED_IMAGE_SUBMISSION_INTERVAL_MS` is `20_000` (`src/domain/jobs/queue.ts`, line `4`) while `scheduler.ts` (`lines 12–14`, `88`) sets `minimumAlarmDelayMs: null` despite Chrome 120+ enforcing a 30s alarm minimum (`CHROME_MIN_ALARM_DELAY_MS = 30_000`).
+   - **8s Connection Revalidation Timeout**: `connectionLifecycle.ts` (`lines 209–245`) times out with `temporarily-unreachable` (`revalidation_deadline_exceeded`) if background-tab throttling delays handshake completion beyond `8_000ms`.
+
+### 10.3 Planned Repair Checklist for Future Images Phase
+
+1. Replace/fallback `requestAnimationFrame` stability waits in `src/platforms/flow/images.ts` with `MutationObserver` + bounded `setTimeout` when `document.visibilityState === "hidden"` so inspection/runtime waits never hang in background tabs.
+2. In `src/background/generationQueue.ts` + `src/platforms/flow/images.ts`, before single `activateFlowImageGenerate`, wait for `button.getBoundingClientRect()` coordinates `(x, y)` to stabilize after prompt expansion, scroll into view if needed, verify `document.elementFromPoint(x, y)` hits the target Generate button (respecting strict single-activation guarantees — never auto-retrying after `authorizeActivation()`), and send `mouseMoved` before `mousePressed`/`mouseReleased`.
+3. Add explicit tab-visibility/focus diagnostics and safe foregrounding/wait-on-visible policy (matching Vids' explicit visibility pattern without breaking background safety or silently replaying unknown attempts) plus align alarm delay documentation/handling with Chrome MV3's 30s floor when worker suspends.

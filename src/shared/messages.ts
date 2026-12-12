@@ -204,6 +204,14 @@ export type RequestPayloads = {
   "flow.videoQueue.pause": { preparedBatchId: string; expectedRevision: number };
   "flow.videoQueue.resume": { preparedBatchId: string; expectedRevision: number; confirmSameAccount?: boolean };
   "flow.videoQueue.recheckAndResume": { preparedBatchId: string; expectedRevision: number; confirmSameAccount?: boolean };
+  "flow.videoQueue.confirmUpdatedReferenceAndResume": {
+    preparedBatchId: string;
+    expectedRevision: number;
+    expectedReferenceId: string;
+    expectedSavedSha256: string;
+    expectedCandidateSha256: string;
+    confirmSameAccount?: boolean;
+  };
   "flow.videoQueue.retryPreAddPickerFailure": { preparedBatchId: string; expectedRevision: number; confirmSameAccount?: boolean };
   "flow.videoQueue.verifyAttachedReferenceAndContinue": { preparedBatchId: string; expectedRevision: number; confirmSameAccount?: boolean };
   "flow.videoQueue.reconcilePreAddFailure": { preparedBatchId: "prepared:default:1235934d-8b2d-43b9-990c-8e103413d179"; expectedRevision: number };
@@ -312,6 +320,7 @@ export const DEFAULT_TIMEOUT_MS: Record<RequestTypes, number> = {
   "flow.videoQueue.pause": 10_000,
   "flow.videoQueue.resume": 45_000,
   "flow.videoQueue.recheckAndResume": 60_000,
+  "flow.videoQueue.confirmUpdatedReferenceAndResume": 60_000,
   "flow.videoQueue.retryPreAddPickerFailure": 60_000,
   "flow.videoQueue.verifyAttachedReferenceAndContinue": 90_000,
   "flow.videoQueue.reconcilePreAddFailure": 30_000,

@@ -358,6 +358,117 @@ describe("P08.3 PreparedBatchReview presentation UI", () => {
     expect(request).toHaveBeenCalledWith("flow.videoQueue.recheckAndResume", { preparedBatchId: "prepared:default:req-12345", expectedRevision: 4 });
   });
 
+  it("offers Accept updated Flow bytes & Resume when MIME and dimensions match and sends confirmed recovery request", async () => {
+    const queue = {
+      queueId: "flow-video:prepared:default:req-12345",
+      preparedBatchId: "prepared:default:req-12345",
+      state: "paused",
+      pauseReason: "candidate_bytes_mismatch",
+      nextActionAt: null,
+      revision: 4,
+      items: [{
+        itemId: "import:default:video:item:0",
+        order: 0,
+        shotId: "1",
+        referenceId: "00000000-0000-4000-8000-000000000001",
+        promptHash: "x".repeat(64),
+        state: "failed",
+        reason: "candidate_bytes_mismatch",
+        byteMismatchDiagnostic: {
+          stage: "candidate_byte_verification",
+          acquisitionRoute: "verified_document_same_origin",
+          preparedSha256: "ref-sha-256",
+          metadataSha256: "ref-sha-256",
+          savedBytesSha256: "ref-sha-256",
+          candidateBytesSha256: "b".repeat(64),
+          candidateMediaId: "67b8fc4f-e688-4a9b-8cc1-472ff37738d8",
+          mimeType: "image/png",
+          preparedByteSize: 1024,
+          savedByteSize: 1024,
+          candidateByteSize: 1026,
+          preparedWidth: 512,
+          preparedHeight: 512,
+          candidateWidth: 512,
+          candidateHeight: 512,
+        },
+      }],
+    };
+    const preparedBatch = batchForQueueItems(mockPreparedBatch, queue.items);
+    const onPreparedBatchUpdated = vi.fn();
+    const resumedQueue = { ...queue, state: "waiting", pauseReason: undefined, revision: 5 };
+    const request = vi.fn(async (type: string) =>
+      type === "flow.videoQueue.get" ? queue
+      : type === "flow.videoQueue.confirmUpdatedReferenceAndResume" ? resumedQueue
+      : null,
+    );
+    const client = { request } as unknown as ReturnType<typeof createFoundationClient>;
+    await act(async () => {
+      root?.render(createElement(PreparedBatchReview, { preparedBatch, persistenceClient: client, onPreparedBatchUpdated }));
+      await Promise.resolve();
+    });
+    expect(container?.textContent).toContain("Flow served 1026 B (expected 1024 B) for the same 512×512 image/png media");
+    const acceptButton = Array.from(container?.querySelectorAll("button") ?? []).find((button) => button.textContent?.includes("Accept updated Flow bytes & Resume"));
+    expect(acceptButton).toBeDefined();
+    await act(async () => { acceptButton?.click(); await Promise.resolve(); });
+    expect(request).toHaveBeenCalledWith("flow.videoQueue.confirmUpdatedReferenceAndResume", {
+      preparedBatchId: "prepared:default:req-12345",
+      expectedRevision: 4,
+      expectedReferenceId: "00000000-0000-4000-8000-000000000001",
+      expectedSavedSha256: "ref-sha-256",
+      expectedCandidateSha256: "b".repeat(64),
+    });
+    expect(onPreparedBatchUpdated).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls.some(([type]) => type === "flow.video.attachReference" || type === "flow.video.generateOnce")).toBe(false);
+  });
+
+  it("hides Accept updated Flow bytes & Resume when MIME or dimensions differ from the prepared reference", async () => {
+    const mismatchedDimsDiagnostic = {
+      stage: "candidate_byte_verification",
+      acquisitionRoute: "verified_document_same_origin",
+      preparedSha256: "a".repeat(64),
+      metadataSha256: "a".repeat(64),
+      savedBytesSha256: "a".repeat(64),
+      candidateBytesSha256: "b".repeat(64),
+      candidateMediaId: "67b8fc4f-e688-4a9b-8cc1-472ff37738d8",
+      mimeType: "image/png",
+      preparedByteSize: 4,
+      savedByteSize: 4,
+      candidateByteSize: 3,
+      preparedWidth: 1,
+      preparedHeight: 1,
+      candidateWidth: 800,
+      candidateHeight: 600,
+    };
+    const queue = {
+      queueId: "flow-video:prepared:default:req-12345",
+      preparedBatchId: "prepared:default:req-12345",
+      state: "paused",
+      pauseReason: "candidate_bytes_mismatch",
+      nextActionAt: null,
+      revision: 4,
+      items: [{
+        itemId: "import:default:video:item:0",
+        order: 0,
+        shotId: "1",
+        referenceId: "00000000-0000-4000-8000-000000000001",
+        promptHash: "x".repeat(64),
+        state: "failed",
+        reason: "candidate_bytes_mismatch",
+        byteMismatchDiagnostic: mismatchedDimsDiagnostic,
+      }],
+    };
+    const preparedBatch = batchForQueueItems(mockPreparedBatch, queue.items);
+    const request = vi.fn(async (type: string) => type === "flow.videoQueue.get" ? queue : null);
+    const client = { request } as unknown as ReturnType<typeof createFoundationClient>;
+    await act(async () => {
+      root?.render(createElement(PreparedBatchReview, { preparedBatch, persistenceClient: client }));
+      await Promise.resolve();
+    });
+    const buttons = Array.from(container?.querySelectorAll("button") ?? []).map((button) => button.textContent?.trim());
+    expect(buttons).toContain("Recheck & Resume");
+    expect(buttons.some((label) => label?.includes("Accept updated Flow bytes & Resume"))).toBe(false);
+  });
+
   it("offers Resume for one pre-intent target_changed failure without attaching or generating from review", async () => {
     const queue = {
       queueId: "flow-video:prepared:default:req-12345", preparedBatchId: "prepared:default:req-12345", state: "paused",
@@ -767,5 +878,49 @@ describe("P08.3 PreparedBatchReview presentation UI", () => {
     expect(container?.textContent).not.toContain("flow_video_queue_invalid");
     expect(Array.from(container?.querySelectorAll("button") ?? []).some((button) => button.textContent?.trim() === "Start")).toBe(true);
     vi.useRealTimers();
+  });
+
+  it("renders Waiting for Flow tab status, Split View guidance, and Pause/Stop actions for waiting_for_tab queues", async () => {
+    const queue = {
+      queueId: "flow-video:prepared:default:req-12345",
+      preparedBatchId: "prepared:default:req-12345",
+      state: "waiting_for_tab",
+      pauseReason: "flow_waiting_for_tab",
+      nextActionAt: null,
+      revision: 9,
+      items: [
+        {
+          itemId: "import:default:video:item:0",
+          order: 0,
+          shotId: "1",
+          referenceId: "00000000-0000-4000-8000-000000000001",
+          promptHash: "a".repeat(64),
+          state: "sent",
+          attemptId: "attempt-1",
+          dispatchReceipt: { attemptId: "attempt-1", storedAt: 10 },
+        },
+        {
+          itemId: "import:default:video:item:1",
+          order: 1,
+          shotId: "2",
+          referenceId: "00000000-0000-4000-8000-000000000002",
+          promptHash: "b".repeat(64),
+          state: "pending",
+          reason: "flow_waiting_for_tab",
+        },
+      ],
+    };
+    const preparedBatch = batchForQueueItems(mockPreparedBatch, queue.items);
+    const request = vi.fn(async (type: string) => (type === "flow.videoQueue.get" ? queue : null));
+    const client = { request } as unknown as ReturnType<typeof createFoundationClient>;
+    await act(async () => {
+      root?.render(createElement(PreparedBatchReview, { preparedBatch, persistenceClient: client }));
+      await Promise.resolve();
+    });
+    expect(container?.textContent).toContain("Waiting for Flow tab");
+    expect(container?.textContent).toContain("keep Flow visible side-by-side in Split View");
+    const buttons = Array.from(container?.querySelectorAll("button") ?? []).map((b) => b.textContent?.trim());
+    expect(buttons).toContain("Pause");
+    expect(buttons).toContain("Stop queue");
   });
 });

@@ -126,8 +126,9 @@ export function inspectFlowVideoReferenceInPage(): {
 }
 
 export type FlowVideoGenerateResult = {
-  status: "dispatched" | "uncertain" | "blocked" | "already_dispatched";
+  status: "dispatched" | "uncertain" | "blocked" | "already_dispatched" | "waiting_for_tab";
   reason?: string;
+  readinessDisabled?: boolean;
   attemptId?: string;
   activationCount?: number;
   pressAttempted?: boolean;
@@ -186,6 +187,19 @@ export function createFlowVideoGenerateHandler(deps: {
     deps.activate ??
     ((tabId, point) =>
       activateFlowImageGenerate(deps.promptPort, tabId, point.x, point.y));
+
+  async function readTabHidden(tabId: number, documentId: string): Promise<boolean> {
+    try {
+      const check = await deps.scripting.executeScript({
+        target: { tabId, documentIds: [documentId] },
+        world: "ISOLATED",
+        func: () => document.visibilityState === "hidden",
+      });
+      return check[0]?.documentId === documentId && check[0]?.result === true;
+    } catch {
+      return false;
+    }
+  }
 
   async function selectedBinding(
     batch: ReturnType<typeof PreparedVideoBatchRecordSchema.parse>,
@@ -409,8 +423,19 @@ export function createFlowVideoGenerateHandler(deps: {
         reason: "prepared_item_pairing_or_hash_mismatch",
       };
     const ref = await readReference(batch, item);
-    if (!ref)
+    if (!ref) {
+      const currentTarget = await selectedBinding(batch);
+      if (
+        currentTarget &&
+        (await readTabHidden(
+          currentTarget.selected.tabId,
+          currentTarget.binding.documentId,
+        ))
+      ) {
+        return { status: "waiting_for_tab", reason: "flow_waiting_for_tab" };
+      }
       return { status: "blocked", reason: "matching_ready_reference_required" };
+    }
     const frame = await deps.promptPort.captureFrame(ref.selected.tabId);
     const frameRoute = flowTabFromUrl(ref.selected.tabId, "Flow", frame.url);
     if (
@@ -425,11 +450,19 @@ export function createFlowVideoGenerateHandler(deps: {
       !filled.immediateMatch ||
       !filled.settledMatch ||
       !filled.stableReadback
-    )
+    ) {
+      if (
+        filled.outcome === "blocked" &&
+        filled.inputMethod === "none" &&
+        (await readTabHidden(ref.selected.tabId, ref.binding.documentId))
+      ) {
+        return { status: "waiting_for_tab", reason: "flow_waiting_for_tab" };
+      }
       return {
         status: filled.outcome === "input-uncertain" ? "uncertain" : "blocked",
         reason: "exact_prompt_readback_failed",
       };
+    }
     const attemptId = deps.createAttemptId?.() ?? crypto.randomUUID();
     let debuggerLease: FlowDebuggerLease | undefined;
     let legacyDebuggerAttached = false;
@@ -473,20 +506,43 @@ export function createFlowVideoGenerateHandler(deps: {
       if (
         generate.composer !== "identified" ||
         !generate.exactPrompt
-      )
+      ) {
+        if (
+          generate.composer !== "identified" &&
+          (await readTabHidden(ref.selected.tabId, ref.binding.documentId))
+        ) {
+          return { status: "waiting_for_tab", reason: "flow_waiting_for_tab" };
+        }
         return {
           status: "blocked",
           reason: "generate_control_or_prompt_preflight_failed",
         };
+      }
       // This is a read-only pre-intent result. The timed queue may wait and
       // retry readiness without creating a generation intent or activating.
-      if (generate.generate === "disabled")
+      if (generate.generate === "disabled") {
+        if (await readTabHidden(ref.selected.tabId, ref.binding.documentId)) {
+          return {
+            status: "waiting_for_tab",
+            reason: "flow_waiting_for_tab",
+            readinessDisabled: true,
+          };
+        }
         return { status: "blocked", reason: "generate_disabled" };
-      if (generate.generate !== "identified" || !generate.buttonObjectId)
+      }
+      if (generate.generate !== "identified" || !generate.buttonObjectId) {
+        if (await readTabHidden(ref.selected.tabId, ref.binding.documentId)) {
+          return { status: "waiting_for_tab", reason: "flow_waiting_for_tab" };
+        }
         return { status: "blocked", reason: "generate_control_or_prompt_preflight_failed" };
+      }
       const point = await position(ref.selected.tabId, generate.buttonObjectId, ref.mediaId, ref.asbToken);
-      if (!point)
+      if (!point) {
+        if (await readTabHidden(ref.selected.tabId, ref.binding.documentId)) {
+          return { status: "waiting_for_tab", reason: "flow_waiting_for_tab" };
+        }
         return { status: "blocked", reason: "generate_control_changed" };
+      }
       const createdAt = now();
       const intent: NonNullable<
         FlowVideoAttachmentOperation["videoGeneration"]

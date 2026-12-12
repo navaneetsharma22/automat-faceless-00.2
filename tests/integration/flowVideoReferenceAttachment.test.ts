@@ -5,6 +5,11 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createConnectionMessageListener } from "../../src/background/handlers/connections";
+import { createFlowVideoQueueHandler } from "../../src/background/handlers/flowVideoQueue";
+import {
+  createFlowVideoGenerateHandler,
+  inspectFlowVideoReferenceInPage,
+} from "../../src/background/handlers/flowVideo";
 import {
   createFlowVideoAttachmentHandler,
   flowVideoAttachmentActionInPage,
@@ -28,6 +33,7 @@ import {
   ExtensionRepositories,
 } from "../../src/storage/repositories";
 import { sha256Bytes } from "../../src/domain/media/references";
+import { sha256Hex } from "../../src/domain/batches/hashPrompt";
 import { createMemoryRepositoryDatabase } from "../unit/repositoryTestSupport";
 
 const extensionId = "flow-video-attachment-integration";
@@ -2567,6 +2573,886 @@ describe("Flow video reference attachment request-to-handler integration (offlin
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe("Explicit user-confirmed Flow reference bytes update (Option 2)", () => {
+    const makeWebp = (...tail: number[]) =>
+      new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, ...tail]);
+
+    async function setupDriftFixture(opts: {
+      originalWebp?: Uint8Array;
+      updatedWebp?: Uint8Array;
+      candidateMimeType?: string;
+      candidateWidth?: number;
+      candidateHeight?: number;
+      rotatedAsbTokenFromPin?: boolean;
+      candidateGalleryUrlOverride?: string;
+      existingOpOnFailed?: boolean;
+      reloadedDocumentId?: string;
+      sharedRefAcrossShots?: boolean;
+    } = {}) {
+      const database = createMemoryRepositoryDatabase();
+      let nowClock = 1_000_000;
+      const repositories = new ExtensionRepositories(database, () => nowClock++);
+      const origBytes = opts.originalWebp ?? makeWebp(1, 2, 3, 4);
+      const nextBytes = opts.updatedWebp ?? makeWebp(1, 2, 3, 4, 5, 6);
+      const origSha = await sha256Bytes(origBytes);
+      const nextSha = await sha256Bytes(nextBytes);
+
+      const shot1RefId = "00000000-0000-4000-8000-000000000101";
+      const shot2RefId = "00000000-0000-4000-8000-000000000102";
+      const shot1Media = "11111111-1111-4111-8111-111111111101";
+      const shot2Media = "d7691480-5d78-4314-86ce-6745da37df9c";
+      const shot2AsbToken = "shot2_asb_token_stable";
+      const shot2CanonicalKey = `https://flow.google.com/asb/${shot2AsbToken}`;
+      const shot2GalleryUrl = `${shot2CanonicalKey}=s1600-rw`;
+      const activeGalleryUrl = opts.candidateGalleryUrlOverride ?? shot2GalleryUrl;
+      const shot2PinCanonicalKey = opts.rotatedAsbTokenFromPin
+        ? "https://flow.google.com/asb/shot2_asb_token_older_session"
+        : shot2CanonicalKey;
+      const shot2ObservedSha = await sha256Hex(shot2PinCanonicalKey);
+      const shot2CanonicalSha = await sha256Hex(shot2CanonicalKey);
+      const docId = opts.reloadedDocumentId ?? documentId;
+
+      const makePin = (refId: string, shotId: string, assetId: string, sourceSha: string, pBytes: Uint8Array, pSha: string) => ({
+        assignmentId: `default:image-batch:${shotId}`,
+        referenceId: refId,
+        captureOperationId: `22222222-2222-4222-8222-22222222210${shotId}`,
+        workspaceId: "default",
+        batchId: "image-batch-1",
+        batchSourceHash: "a".repeat(64),
+        shotId,
+        promptHash: String(Number(shotId) + 1).repeat(64).slice(0, 64),
+        selectionVersion: `33333333-3333-4333-8333-33333333310${shotId}`,
+        assignmentVersion: 1,
+        flowProjectId: projectId,
+        tabId,
+        canonicalTarget,
+        documentId,
+        providerAssetId: assetId,
+        observedSourceSha256: sourceSha,
+        sha256: pSha,
+        mimeType: "image/webp" as const,
+        byteSize: pBytes.byteLength,
+        width: 1376,
+        height: 768,
+        capturedAt: 1,
+        acquisitionProvenance: "verified_flow_document_same_origin_fetch" as const,
+        qualityProvenance: "observed_resource_original_bytes_no_upscale" as const,
+        bytes: new Blob([pBytes.slice().buffer as ArrayBuffer], { type: "image/webp" }),
+      });
+
+      const pin1 = makePin(shot1RefId, "1", shot1Media, await sha256Hex("https://flow.google.com/asb/shot1"), origBytes, origSha);
+      const pin2 = makePin(shot2RefId, "2", shot2Media, shot2ObservedSha, origBytes, origSha);
+      await database.pinnedReferenceMedia.put(pin1);
+      await database.pinnedReferenceMedia.put(pin2);
+
+      const shot1Hash = "1".repeat(64);
+      const shot2Hash = "2".repeat(64);
+      const driftBatch = {
+        id: batchId,
+        requestId: "44444444-4444-4444-8444-444444444444",
+        workspaceId: "default",
+        preparedAt: 1,
+        videoBatchId: "video-source-1",
+        videoSourceHash: "e".repeat(64),
+        videoSourceText: '{"scene":"shot 1"}\n{"scene":"shot 2"}',
+        imageSourceBatchId: "image-batch-1",
+        imageSourceBatchHash: "f".repeat(64),
+        destination: "Flow" as const,
+        target: {
+          provider: "Flow" as const,
+          tabId,
+          canonicalTarget,
+          projectId,
+          documentId,
+          verification: "verified" as const,
+          verifiedAt: 1,
+        },
+        manualSettingsDeclaration: {
+          confirmationId: "confirm-1",
+          confirmedAt: 1,
+          destination: "Flow" as const,
+          declaredDurationSeconds: 8,
+          tabId,
+          canonicalTarget,
+          projectId,
+          documentId,
+        },
+        status: "prepared" as const,
+        itemCount: 2,
+        items: [
+          {
+            itemId: "import:default:video:item:0",
+            order: 0,
+            canonicalShotId: "1",
+            rawJsonBody: '{"scene":"shot 1"}',
+            contentHash: shot1Hash,
+            sourceSpan: { start: 0, end: 18 },
+            reference: {
+              referenceId: opts.sharedRefAcrossShots ? shot2RefId : shot1RefId,
+              assignmentVersion: 1,
+              sha256: origSha,
+              mimeType: "image/webp",
+              byteSize: origBytes.byteLength,
+              width: 1376,
+              height: 768,
+              capturedAt: 1,
+            },
+          },
+          {
+            itemId: "import:default:video:item:1",
+            order: 1,
+            canonicalShotId: "2",
+            rawJsonBody: '{"scene":"shot 2"}',
+            contentHash: shot2Hash,
+            sourceSpan: { start: 19, end: 37 },
+            reference: {
+              referenceId: shot2RefId,
+              assignmentVersion: 1,
+              sha256: origSha,
+              mimeType: "image/webp",
+              byteSize: origBytes.byteLength,
+              width: 1376,
+              height: 768,
+              capturedAt: 1,
+            },
+          },
+        ],
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      await database.preparedVideoBatches.put(driftBatch);
+      await database.selectedTargets.put({
+        provider: "Flow",
+        tabId,
+        canonicalTarget,
+        verification: "verified",
+        connectionState: "verified",
+        verificationBinding: {
+          provider: "Flow",
+          tabId,
+          canonicalTarget,
+          projectId,
+          frameId: 0,
+          documentId: docId,
+          documentToken: "doc-token",
+          extensionBuildId: BUILD_ID,
+          extensionProtocolVersion: PROTOCOL_VERSION,
+          connectorBuildId: BUILD_ID,
+          connectorProtocolVersion: CONNECTOR_PROTOCOL_VERSION,
+          capability: "read-only-connection-v1",
+          verifiedAt: 1,
+        },
+        updatedAt: 1,
+      });
+
+      const shot1Op = {
+        id: `${batchId}:import:default:video:item:0`,
+        preparedBatchId: batchId,
+        itemId: "import:default:video:item:0",
+        referenceId: opts.sharedRefAcrossShots ? shot2RefId : shot1RefId,
+        status: "attached" as const,
+        updatedAt: 10,
+        verifiedAttachment: { documentId, mediaId: shot1Media, verifiedAt: 10 },
+        videoGeneration: {
+          attemptId: "attempt-shot-1",
+          state: "dispatched" as const,
+          preparedBatchId: batchId,
+          itemId: "import:default:video:item:0",
+          canonicalShotId: "1",
+          promptHash: shot1Hash,
+          referenceId: opts.sharedRefAcrossShots ? shot2RefId : shot1RefId,
+          tabId,
+          documentId,
+          projectId,
+          canonicalTarget,
+          updatedAt: 20,
+        },
+      };
+      await database.flowVideoAttachmentOperations.put(shot1Op);
+      if (opts.existingOpOnFailed) {
+        await database.flowVideoAttachmentOperations.put({
+          id: `${batchId}:import:default:video:item:1`,
+          preparedBatchId: batchId,
+          itemId: "import:default:video:item:1",
+          referenceId: shot2RefId,
+          status: "uncertain",
+          reason: "attachment_uncertain",
+          updatedAt: 30,
+        });
+      }
+
+      const byteMismatchDiagnostic = {
+        stage: "candidate_byte_verification" as const,
+        acquisitionRoute: "verified_document_same_origin" as const,
+        preparedSha256: origSha,
+        metadataSha256: origSha,
+        savedBytesSha256: origSha,
+        candidateBytesSha256: nextSha,
+        candidateMediaId: shot2Media,
+        mimeType: "image/webp",
+        preparedByteSize: origBytes.byteLength,
+        savedByteSize: origBytes.byteLength,
+        candidateByteSize: nextBytes.byteLength,
+        preparedWidth: 1376,
+        preparedHeight: 768,
+        candidateWidth: 1376,
+        candidateHeight: 768,
+        attemptedRepresentation: "detail_original" as const,
+        representationFailureReason: "webp_sha256_mismatch",
+      };
+
+      const queueId = `flow-video:${batchId}`;
+      await repositories.createFlowVideoQueue({
+        queueId,
+        preparedBatchId: batchId,
+        state: "paused",
+        pauseReason: "candidate_bytes_mismatch",
+        items: [
+          {
+            itemId: "import:default:video:item:0",
+            order: 0,
+            shotId: "1",
+            referenceId: opts.sharedRefAcrossShots ? shot2RefId : shot1RefId,
+            promptHash: shot1Hash,
+            state: "sent",
+            attemptId: "attempt-shot-1",
+            dispatchReceipt: { attemptId: "attempt-shot-1", storedAt: 20 },
+          },
+          {
+            itemId: "import:default:video:item:1",
+            order: 1,
+            shotId: "2",
+            referenceId: shot2RefId,
+            promptHash: shot2Hash,
+            state: "failed",
+            reason: "candidate_bytes_mismatch",
+            byteMismatchDiagnostic,
+          },
+        ],
+        lastDispatchAt: 20,
+        nextActionAt: null,
+        revision: 3,
+        createdAt: 1,
+        updatedAt: 30,
+      });
+
+      const addActivation = vi.fn(async () => ({ ok: true, already: false }));
+      const generateOnce = vi.fn(async (pBatchId: string, pItemId: string) => {
+        const currentOp = await repositories.getFlowVideoAttachmentOperation(`${pBatchId}:${pItemId}`);
+        if (currentOp) {
+          await repositories.putFlowVideoAttachmentOperation({
+            ...currentOp,
+            videoGeneration: {
+              attemptId: `attempt-${pItemId}`,
+              state: "dispatched",
+              preparedBatchId: pBatchId,
+              itemId: pItemId,
+              canonicalShotId: "2",
+              promptHash: shot2Hash,
+              referenceId: shot2RefId,
+              tabId,
+              documentId: docId,
+              projectId,
+              canonicalTarget,
+              updatedAt: nowClock++,
+            },
+            updatedAt: nowClock++,
+          });
+        }
+        return { status: "dispatched", attemptId: `attempt-${pItemId}` };
+      });
+      let liveCaptureBytes = nextBytes;
+      const executeScript = vi.fn(async (input: unknown) => {
+        const injection = input as MockInjection;
+        if (injection.func === flowVideoGalleryCandidateInPage) {
+          return [{ documentId: docId, result: { ok: true, href: canonicalTarget, candidate: { id: shot2Media, url: activeGalleryUrl } } }];
+        }
+        if (injection.func === flowResolveOriginalImageUrlInPage) {
+          return [{
+            documentId: docId,
+            result: {
+              ok: true,
+              opened: true,
+              url: shot2GalleryUrl,
+              href: `${canonicalTarget}/edit/268e65f5-7fd4-4918-9e9e-6744371d16a8`,
+              observedUrls: [shot2GalleryUrl],
+              observedCandidates: [{ url: shot2GalleryUrl, sourceKind: "observed_detail_image", width: 1376, height: 768 }],
+            },
+          }];
+        }
+        if (injection.func === flowRestoreGalleryAfterOriginalResolutionInPage) {
+          return [{ documentId: docId, result: { ok: true, href: canonicalTarget } }];
+        }
+        if (injection.func === flowReferenceCaptureInPage) {
+          const data = Buffer.from(liveCaptureBytes).toString("base64");
+          return [{
+            documentId: docId,
+            result: {
+              ok: true,
+              data,
+              mimeType: opts.candidateMimeType ?? "image/webp",
+              width: opts.candidateWidth ?? 1376,
+              height: opts.candidateHeight ?? 768,
+              byteLength: liveCaptureBytes.byteLength,
+              redirectOriginValid: true,
+            },
+          }];
+        }
+        if (injection.func === flowVideoAttachmentStructurePreflightInPage) {
+          return [{ documentId: docId, result: { ok: true, href: canonicalTarget } }];
+        }
+        if (injection.func === flowVideoAttachmentActionInPage) {
+          return [{ documentId: docId, result: await addActivation() }];
+        }
+        return [{ documentId: docId, result: { ok: true } }];
+      });
+
+      const attachmentHandler = createFlowVideoAttachmentHandler({
+        repositories,
+        scripting: { executeScript },
+        getTab: async () => ({ id: tabId, url: canonicalTarget }),
+        revalidate: async () => undefined,
+      });
+      const queueHandler = createFlowVideoQueueHandler({
+        repositories,
+        alarms: { create: vi.fn(), clear: vi.fn() } as never,
+        attachReference: (pBatchId, pItemId) => attachmentHandler.attach(pBatchId, pItemId),
+        generateOnce,
+        inspectReferenceBytes: (pBatchId, pItemId) => attachmentHandler.inspectReferenceBytes(pBatchId, pItemId),
+        captureUpdatedSameIdentityReferenceBytes: (cInput) =>
+          attachmentHandler.captureUpdatedSameIdentityReferenceBytes(cInput),
+        revalidate: async () => undefined,
+        now: () => nowClock++,
+      });
+      const listener = createConnectionMessageListener(extensionId, {
+        repositories,
+        preferences: new ChromePreferenceRepository({
+          get: async () => ({}),
+          set: async () => undefined,
+        }),
+        flowVideoAttachment: attachmentHandler,
+        flowVideoQueue: queueHandler,
+      });
+      const client = createFoundationClient(
+        {
+          async sendMessage(request: unknown) {
+            return await new Promise((resolve) => {
+              listener(
+                request,
+                { id: extensionId, url: `chrome-extension://${extensionId}/index.html` },
+                resolve,
+              );
+            });
+          },
+        },
+        { makeRequestId: () => `req-${nowClock++}` },
+      );
+
+      return {
+        client,
+        repositories,
+        addActivation,
+        generateOnce,
+        origSha,
+        nextSha,
+        origBytes,
+        nextBytes,
+        shot2RefId,
+        shot2CanonicalSha,
+        setLiveCaptureBytes(value: Uint8Array) {
+          liveCaptureBytes = value;
+        },
+      };
+    }
+
+    it("keeps attach/recheck strict, then atomically accepts confirmed 2-byte WebP drift and dispatches remaining shot without replaying Sent shot 1", async () => {
+      const f = await setupDriftFixture();
+
+      await expect(
+        f.client.request("flow.videoQueue.recheckAndResume", {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+        }),
+      ).rejects.toMatchObject({ code: "reference_recheck_did_not_match" });
+      expect(f.addActivation).not.toHaveBeenCalled();
+
+      const updatedQueue = await f.client.request(
+        "flow.videoQueue.confirmUpdatedReferenceAndResume",
+        {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: f.shot2RefId,
+          expectedSavedSha256: f.origSha,
+          expectedCandidateSha256: f.nextSha,
+        },
+      ) as {
+        state: string;
+        items: Array<{ itemId: string; state: string; priorReason?: string; attemptId?: string }>;
+      };
+
+      expect(updatedQueue.state).toBe("sent");
+      expect(updatedQueue.items[0]).toMatchObject({
+        itemId: "import:default:video:item:0",
+        state: "sent",
+        attemptId: "attempt-shot-1",
+      });
+      expect(updatedQueue.items[1]).toMatchObject({
+        itemId: "import:default:video:item:1",
+        state: "sent",
+        priorReason: "candidate_bytes_mismatch",
+        attemptId: "attempt-import:default:video:item:1",
+      });
+      expect(f.addActivation).toHaveBeenCalledTimes(1);
+      expect(f.generateOnce).toHaveBeenCalledTimes(1);
+      expect(f.generateOnce).toHaveBeenCalledWith(batchId, "import:default:video:item:1");
+
+      const updatedBatch = await f.repositories.getPreparedVideoBatchById(batchId);
+      expect(updatedBatch?.items[0]?.reference.sha256).toBe(f.origSha);
+      expect(updatedBatch?.items[1]?.reference.sha256).toBe(f.nextSha);
+      expect(updatedBatch?.items[1]?.reference.assignmentVersion).toBe(2);
+      expect(updatedBatch?.items[1]?.reference.byteSize).toBe(f.nextBytes.byteLength);
+
+      const updatedPin = await f.repositories.getReferenceById(f.shot2RefId);
+      expect(updatedPin?.sha256).toBe(f.nextSha);
+      expect(updatedPin?.assignmentVersion).toBe(2);
+      expect(await sha256Bytes(new Uint8Array(await updatedPin!.bytes.arrayBuffer()))).toBe(f.nextSha);
+    });
+
+    it("allows confirmUpdatedReferenceAndResume when Flow rotates the /asb/ preview token on the same Media ID UUID, updating observedSourceSha256 and dispatching", async () => {
+      const f = await setupDriftFixture({ rotatedAsbTokenFromPin: true });
+      const beforePin = await f.repositories.getReferenceById(f.shot2RefId);
+      expect(beforePin?.observedSourceSha256).not.toBe(f.shot2CanonicalSha);
+
+      const updatedQueue = await f.client.request(
+        "flow.videoQueue.confirmUpdatedReferenceAndResume",
+        {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: f.shot2RefId,
+          expectedSavedSha256: f.origSha,
+          expectedCandidateSha256: f.nextSha,
+        },
+      ) as { state: string };
+
+      expect(updatedQueue.state).toBe("sent");
+      expect(f.addActivation).toHaveBeenCalledTimes(1);
+      expect(f.generateOnce).toHaveBeenCalledTimes(1);
+      const afterPin = await f.repositories.getReferenceById(f.shot2RefId);
+      expect(afterPin?.observedSourceSha256).toBe(f.shot2CanonicalSha);
+      expect(afterPin?.sha256).toBe(f.nextSha);
+      expect(afterPin?.assignmentVersion).toBe(2);
+    });
+
+    it("rejects confirmUpdatedReferenceAndResume on untrusted or mismatched canonical source, dimension/MIME/signature mismatch, TOCTOU drift, existing operation, shared ref, and missing reload confirmation", async () => {
+      const untrustedHost = await setupDriftFixture({
+        candidateGalleryUrlOverride: "https://evil.example/asb/spoofed=s1600-rw",
+      });
+      await expect(
+        untrustedHost.client.request("flow.videoQueue.confirmUpdatedReferenceAndResume", {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: untrustedHost.shot2RefId,
+          expectedSavedSha256: untrustedHost.origSha,
+          expectedCandidateSha256: untrustedHost.nextSha,
+        }),
+      ).rejects.toMatchObject({ code: "reference_origin_unsupported" });
+
+      const mismatchedAssetUrl = await setupDriftFixture({
+        candidateGalleryUrlOverride: "https://flow-content.google/image/99999999-9999-4999-8999-999999999999",
+      });
+      await expect(
+        mismatchedAssetUrl.client.request("flow.videoQueue.confirmUpdatedReferenceAndResume", {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: mismatchedAssetUrl.shot2RefId,
+          expectedSavedSha256: mismatchedAssetUrl.origSha,
+          expectedCandidateSha256: mismatchedAssetUrl.nextSha,
+        }),
+      ).rejects.toMatchObject({ code: "reference_media_id_mismatch" });
+
+      const wrongDims = await setupDriftFixture({ candidateWidth: 800, candidateHeight: 600 });
+      await expect(
+        wrongDims.client.request("flow.videoQueue.confirmUpdatedReferenceAndResume", {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: wrongDims.shot2RefId,
+          expectedSavedSha256: wrongDims.origSha,
+          expectedCandidateSha256: wrongDims.nextSha,
+        }),
+      ).rejects.toMatchObject({ code: "reference_dimensions_mismatch" });
+
+      const wrongMime = await setupDriftFixture({ candidateMimeType: "image/jpeg" });
+      await expect(
+        wrongMime.client.request("flow.videoQueue.confirmUpdatedReferenceAndResume", {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: wrongMime.shot2RefId,
+          expectedSavedSha256: wrongMime.origSha,
+          expectedCandidateSha256: wrongMime.nextSha,
+        }),
+      ).rejects.toMatchObject({ code: "reference_mime_mismatch" });
+
+      const badSignature = await setupDriftFixture({ updatedWebp: new Uint8Array([9, 9, 9, 9, 9, 9]) });
+      await expect(
+        badSignature.client.request("flow.videoQueue.confirmUpdatedReferenceAndResume", {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: badSignature.shot2RefId,
+          expectedSavedSha256: badSignature.origSha,
+          expectedCandidateSha256: badSignature.nextSha,
+        }),
+      ).rejects.toMatchObject({ code: "reference_signature_invalid" });
+
+      const toctouDrift = await setupDriftFixture();
+      toctouDrift.setLiveCaptureBytes(makeWebp(7, 8, 9, 10, 11, 12));
+      await expect(
+        toctouDrift.client.request("flow.videoQueue.confirmUpdatedReferenceAndResume", {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: toctouDrift.shot2RefId,
+          expectedSavedSha256: toctouDrift.origSha,
+          expectedCandidateSha256: toctouDrift.nextSha,
+        }),
+      ).rejects.toMatchObject({ code: "candidate_bytes_changed_since_diagnostic" });
+
+      const existingOp = await setupDriftFixture({ existingOpOnFailed: true });
+      await expect(
+        existingOp.client.request("flow.videoQueue.confirmUpdatedReferenceAndResume", {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: existingOp.shot2RefId,
+          expectedSavedSha256: existingOp.origSha,
+          expectedCandidateSha256: existingOp.nextSha,
+        }),
+      ).rejects.toMatchObject({ code: "failed_item_has_existing_operation" });
+
+      const sharedRef = await setupDriftFixture({ sharedRefAcrossShots: true });
+      await expect(
+        sharedRef.client.request("flow.videoQueue.confirmUpdatedReferenceAndResume", {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: sharedRef.shot2RefId,
+          expectedSavedSha256: sharedRef.origSha,
+          expectedCandidateSha256: sharedRef.nextSha,
+        }),
+      ).rejects.toMatchObject({ code: "shared_reference_id_not_recoverable" });
+
+      const reloaded = await setupDriftFixture({ reloadedDocumentId: "flow-document-reloaded" });
+      await expect(
+        reloaded.client.request("flow.videoQueue.confirmUpdatedReferenceAndResume", {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: reloaded.shot2RefId,
+          expectedSavedSha256: reloaded.origSha,
+          expectedCandidateSha256: reloaded.nextSha,
+        }),
+      ).rejects.toMatchObject({ code: "flow_same_account_confirmation_required" });
+
+      const rebound = await reloaded.client.request(
+        "flow.videoQueue.confirmUpdatedReferenceAndResume",
+        {
+          preparedBatchId: batchId,
+          expectedRevision: 3,
+          expectedReferenceId: reloaded.shot2RefId,
+          expectedSavedSha256: reloaded.origSha,
+          expectedCandidateSha256: reloaded.nextSha,
+          confirmSameAccount: true,
+        },
+      ) as { state: string; executionDocumentRebind?: { toDocumentId: string } };
+      expect(rebound.state).toBe("sent");
+      expect(rebound.executionDocumentRebind?.toDocumentId).toBe("flow-document-reloaded");
+    });
+  });
+
+  describe("Flow video Split-Window & background waiting_for_tab integration", () => {
+    const makeWebpBytes = (...tail: number[]) =>
+      new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, ...tail]);
+    it("holds in waiting_for_tab on hidden picker pre-Add failure and automatically attaches & dispatches via onTargetVisible when tab becomes visible", async () => {
+      const database = createMemoryRepositoryDatabase();
+      let nowClock = 5_000_000;
+      const repositories = new ExtensionRepositories(database, () => nowClock++);
+      const shot1Bytes = makeWebpBytes(1, 2, 3);
+      const shot1Sha = await sha256Bytes(shot1Bytes);
+      const refId = "00000000-0000-4000-8000-000000000201";
+      const mediaId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      const localBatchId = "prepared:default:waiting-for-tab-integration";
+      const targetUrl = `https://flow.google.com/project/${projectId}`;
+
+      await database.pinnedReferenceMedia.put({
+        assignmentId: "default:img:1",
+        referenceId: refId,
+        captureOperationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        workspaceId: "default",
+        batchId: "img-batch",
+        batchSourceHash: "a".repeat(64),
+        shotId: "1",
+        promptHash: "c".repeat(64),
+        selectionVersion: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        assignmentVersion: 1,
+        flowProjectId: projectId,
+        tabId,
+        canonicalTarget: targetUrl,
+        documentId,
+        providerAssetId: mediaId,
+        observedSourceSha256: await sha256Hex("https://flow.google.com/asb/vis_shot1"),
+        sha256: shot1Sha,
+        mimeType: "image/webp",
+        byteSize: shot1Bytes.byteLength,
+        width: 1376,
+        height: 768,
+        capturedAt: 1,
+        acquisitionProvenance: "verified_flow_document_same_origin_fetch",
+        qualityProvenance: "observed_resource_original_bytes_no_upscale",
+        bytes: new Blob([shot1Bytes.slice().buffer as ArrayBuffer], { type: "image/webp" }),
+      });
+
+      const rawJsonBody = JSON.stringify({ shot_id: "1", prompt_type: "video", scene: "Visible check" });
+      const contentHash = await sha256Hex(rawJsonBody);
+      await database.preparedVideoBatches.put({
+        id: localBatchId,
+        requestId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        workspaceId: "default",
+        preparedAt: 1,
+        videoBatchId: "video-src-vis",
+        videoSourceHash: contentHash,
+        videoSourceText: rawJsonBody,
+        imageSourceBatchId: "img-batch",
+        imageSourceBatchHash: "f".repeat(64),
+        destination: "Flow",
+        target: {
+          provider: "Flow",
+          tabId,
+          canonicalTarget: targetUrl,
+          projectId,
+          documentId,
+          verification: "verified",
+          verifiedAt: 1,
+        },
+        manualSettingsDeclaration: {
+          confirmationId: "confirm-vis",
+          confirmedAt: 1,
+          destination: "Flow",
+          declaredDurationSeconds: 8,
+          tabId,
+          canonicalTarget: targetUrl,
+          projectId,
+          documentId,
+        },
+        status: "prepared",
+        itemCount: 1,
+        items: [
+          {
+            itemId: "import:default:video:item:0",
+            order: 0,
+            shotId: "1",
+            canonicalShotId: "1",
+            rawJsonBody,
+            contentHash,
+            sourceSpan: { start: 0, end: rawJsonBody.length },
+            reference: {
+              referenceId: refId,
+              assignmentVersion: 1,
+              sha256: shot1Sha,
+              mimeType: "image/webp",
+              byteSize: shot1Bytes.byteLength,
+              width: 1376,
+              height: 768,
+              capturedAt: 1,
+            },
+          },
+        ],
+        createdAt: 1,
+        updatedAt: 1,
+      });
+
+      await database.selectedTargets.put({
+        provider: "Flow",
+        tabId,
+        canonicalTarget: targetUrl,
+        title: "Flow Project",
+        verification: "verified",
+        connectionState: "verified",
+        reconnectEnabled: true,
+        revision: 1,
+        updatedAt: 1,
+        verificationBinding: {
+          provider: "Flow",
+          tabId,
+          canonicalTarget: targetUrl,
+          projectId,
+          documentId,
+          verifiedAt: 1,
+          extensionBuildId: BUILD_ID,
+          extensionProtocolVersion: PROTOCOL_VERSION,
+          connectorBuildId: BUILD_ID,
+          connectorProtocolVersion: CONNECTOR_PROTOCOL_VERSION,
+        },
+      });
+
+      let tabHidden = true;
+      let pickerClicks = 0;
+      const activateCalls = vi.fn(async () => ({ complete: true, pressAttempted: true, releaseAttempted: true }));
+      const executeScript = vi.fn(async (input: unknown) => {
+        const injection = input as MockInjection;
+        if (injection.func === flowVideoGalleryCandidateInPage) {
+          return [{
+            documentId,
+            result: {
+              ok: true,
+              href: targetUrl,
+              candidate: { id: mediaId, url: "https://flow.google.com/asb/vis_shot1=s1600-rw" },
+            },
+          }];
+        }
+        if (injection.func === flowResolveOriginalImageUrlInPage) {
+          return [{
+            documentId,
+            result: {
+              ok: true,
+              opened: true,
+              url: "https://flow.google.com/asb/vis_shot1=s1600-rw",
+              href: `${targetUrl}/edit/12345`,
+              observedUrls: ["https://flow.google.com/asb/vis_shot1=s1600-rw"],
+              observedCandidates: [{ url: "https://flow.google.com/asb/vis_shot1=s1600-rw", sourceKind: "observed_detail_image", width: 1376, height: 768 }],
+            },
+          }];
+        }
+        if (injection.func === flowRestoreGalleryAfterOriginalResolutionInPage) {
+          return [{ documentId, result: { ok: true, href: targetUrl } }];
+        }
+        if (injection.func === flowReferenceCaptureInPage) {
+          return [{
+            documentId,
+            result: {
+              ok: true,
+              data: Buffer.from(shot1Bytes).toString("base64"),
+              mimeType: "image/webp",
+              width: 1376,
+              height: 768,
+              byteLength: shot1Bytes.byteLength,
+              redirectOriginValid: true,
+            },
+          }];
+        }
+        if (injection.func === flowVideoAttachmentStructurePreflightInPage) {
+          return [{ documentId, result: { ok: true, href: targetUrl } }];
+        }
+        if (injection.func === flowVideoAttachmentActionInPage) {
+          pickerClicks += 1;
+          if (tabHidden) {
+            return [{ documentId, result: { ok: false, reason: "picker_selected_preview_mismatch" } }];
+          }
+          return [{ documentId, result: { ok: true, already: false } }];
+        }
+        if (injection.func === inspectFlowVideoReferenceInPage) {
+          return [{
+            documentId,
+            result: {
+              href: targetUrl,
+              composerCount: 1,
+              chips: [{ busy: "false", urls: ["https://flow.google.com/asb/vis_shot1=s1600-rw"], url: "https://flow.google.com/asb/vis_shot1=s1600-rw" }],
+            },
+          }];
+        }
+        // Visibility probe () => document.visibilityState === "hidden"
+        return [{ documentId, result: tabHidden }];
+      });
+
+      const attachmentHandler = createFlowVideoAttachmentHandler({
+        repositories,
+        scripting: { executeScript },
+        getTab: async () => ({ id: tabId, url: targetUrl }),
+        revalidate: async () => undefined,
+      });
+      const generateHandler = createFlowVideoGenerateHandler({
+        repositories,
+        scripting: { executeScript },
+        getTab: async () => ({ id: tabId, url: targetUrl }),
+        revalidate: async () => undefined,
+        promptPort: {
+          getSelection: async () => ({ tabId, canonicalTarget: targetUrl }),
+          getTab: async () => ({ tabId, provider: "Flow", projectId, canonicalTarget: targetUrl, title: "Flow", url: targetUrl }),
+          hasRequiredApis: () => true,
+          hasDebuggerPermission: async () => true,
+          attach: async () => undefined,
+          sendCommand: async () => ({}),
+          detach: async () => undefined,
+          captureFrame: async () => ({ frameId: "f1", loaderId: "l1", url: targetUrl, documentId, senderFrameId: 0 }),
+          readFrame: async () => ({ frameId: "f1", loaderId: "l1", url: targetUrl, documentId, senderFrameId: 0 }),
+        },
+        enterPrompt: async (text) => ({
+          outcome: "filled",
+          stage: "settled-readback",
+          code: "fill_verified",
+          message: "ok",
+          connectorReachable: true,
+          composer: "identified",
+          methodCompatible: true,
+          fillVerified: true,
+          generationAvailable: false,
+          inputMethod: "CDP Input.insertText",
+          expectedCodeUnits: text.length,
+          expectedUtf8Bytes: text.length,
+          expectedSha256: contentHash,
+          immediateMatch: true,
+          settledMatch: true,
+          stableReadback: true,
+          elapsedMs: 10,
+        }),
+        inspectGenerate: async () => ({
+          composer: "identified",
+          exactPrompt: true,
+          generate: "identified",
+          buttonObjectId: "btn-1",
+        }),
+        buttonPosition: async () => ({ x: 100, y: 200 }),
+        activate: activateCalls,
+        now: () => nowClock++,
+      });
+      const queueHandler = createFlowVideoQueueHandler({
+        repositories,
+        alarms: { create: vi.fn(), clear: vi.fn() } as never,
+        attachReference: (pBatchId, pItemId) => attachmentHandler.attach(pBatchId, pItemId),
+        generateOnce: (pBatchId, pItemId) => generateHandler.generateOnce(pBatchId, pItemId),
+        revalidate: async () => undefined,
+        now: () => nowClock++,
+      });
+
+      const hiddenQueue = await queueHandler.start(localBatchId);
+      expect(hiddenQueue.state).toBe("waiting_for_tab");
+      expect(hiddenQueue.pauseReason).toBe("flow_waiting_for_tab");
+      expect(hiddenQueue.items[0]?.state).toBe("pending");
+      const opAfterHidden = await repositories.getFlowVideoAttachmentOperation(`${localBatchId}:import:default:video:item:0`);
+      expect(opAfterHidden?.status).toBe("blocked");
+      expect(opAfterHidden?.preAddReconciliationEvidence?.addClickAttempted).toBe(false);
+      expect(activateCalls).not.toHaveBeenCalled();
+
+      // Switch to split-window / visible Flow tab and wake automatically
+      tabHidden = false;
+      await queueHandler.onTargetVisible(tabId);
+      const sentQueue = await queueHandler.get(localBatchId);
+      expect(sentQueue?.state).toBe("sent");
+      expect(sentQueue?.items[0]?.state).toBe("sent");
+      expect(pickerClicks).toBe(2);
+      expect(activateCalls).toHaveBeenCalledTimes(1);
+
+      // Post-Add uncertain failure never transitions to waiting_for_tab even when tab is hidden
+      tabHidden = true;
+      await repositories.putFlowVideoAttachmentOperation({
+        id: `${localBatchId}:uncertain-post-add`,
+        preparedBatchId: localBatchId,
+        itemId: "uncertain-post-add",
+        referenceId: refId,
+        status: "uncertain",
+        reason: "attachment_uncertain",
+        updatedAt: nowClock++,
+      });
+      const postAddOp = await attachmentHandler.attach(localBatchId, "uncertain-post-add");
+      expect(postAddOp.status).toBe("blocked");
+      expect(postAddOp.status).not.toBe("waiting_for_tab");
     });
   });
 });

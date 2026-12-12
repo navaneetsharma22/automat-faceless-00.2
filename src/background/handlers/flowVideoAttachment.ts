@@ -1,11 +1,13 @@
 import type { ExtensionRepositories } from "../../storage/repositories";
 import {
+  MAX_REFERENCE_CAPTURE_BYTES,
   ReferenceAssignmentRecordSchema,
   ReferenceByteComparisonDiagnosticSchema,
   sha256Bytes,
   type FlowFallbackDiagnostic,
   type FlowObservedRepresentation,
 } from "../../domain/media/references";
+import { sha256Hex } from "../../domain/batches/hashPrompt";
 import {
   PreparedVideoBatchRecordSchema,
   VideoSettingsConfirmationSchema,
@@ -20,8 +22,10 @@ import {
   type FlowObservedCandidate,
 } from "../../platforms/flow/references";
 import {
+  decodeFlowReferenceImage,
   fetchFlowReferenceBytes,
   flowReferenceResource,
+  flowReferenceSignatureValid,
   resolveFlowReferenceFetcher,
 } from "../../platforms/flow/referenceResource";
 import {
@@ -274,6 +278,16 @@ export async function flowVideoGalleryCandidateInPage(
   ) {
     pushScroller(document.scrollingElement);
   }
+  const emitScroll = (targetScroller: HTMLElement) => {
+    try {
+      targetScroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+    } catch { /* ignore synthetic scroll event error */ }
+    if (targetScroller === document.scrollingElement || targetScroller === document.documentElement) {
+      try {
+        window.dispatchEvent(new Event("scroll"));
+      } catch { /* ignore synthetic scroll event error */ }
+    }
+  };
   const maxChecksPerScroller = 256;
   for (const scroller of scrollers) {
     const originalTop = scroller.scrollTop;
@@ -283,23 +297,32 @@ export async function flowVideoGalleryCandidateInPage(
     const steps = Math.max(1, Math.ceil(maxTop / step) + 1);
     if (steps > maxChecksPerScroller) {
       scroller.scrollTop = originalTop;
-      try {
-        scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
-      } catch { /* ignore synthetic scroll event error */ }
+      emitScroll(scroller);
       await new Promise((resolve) => setTimeout(resolve, 60));
       return { ok: false, href: location.href, reason: "candidate_search_incomplete" };
     }
+    const smoothFrames = steps > 40 ? 4 : 7;
+    const frameDelayMs = steps > 40 ? 10 : 20;
+    const settleDelayMs = steps > 40 ? 45 : 70;
     for (let index = 0; index < steps; index++) {
-      scroller.scrollTop = Math.min(maxTop, index * step);
-      try {
-        scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
-      } catch { /* ignore synthetic scroll event error */ }
-      if (scroller === document.scrollingElement || scroller === document.documentElement) {
-        try {
-          window.dispatchEvent(new Event("scroll"));
-        } catch { /* ignore synthetic scroll event error */ }
+      const targetTop = Math.min(maxTop, index * step);
+      const startTop = scroller.scrollTop;
+      if (index === 0 && originalTop === 0 && startTop === 0) continue;
+      const delta = targetTop - startTop;
+      if (Math.abs(delta) >= 16) {
+        for (let frame = 1; frame <= smoothFrames; frame++) {
+          scroller.scrollTop =
+            frame === smoothFrames
+              ? targetTop
+              : Math.round(startTop + (delta * frame) / smoothFrames);
+          emitScroll(scroller);
+          await new Promise((resolve) => setTimeout(resolve, frameDelayMs));
+        }
+      } else {
+        scroller.scrollTop = targetTop;
+        emitScroll(scroller);
       }
-      await new Promise((resolve) => setTimeout(resolve, 120));
+      await new Promise((resolve) => setTimeout(resolve, settleDelayMs));
       const state = await readSettled();
       if (state.reason)
         return { ok: false, href: location.href, reason: state.reason };
@@ -307,9 +330,7 @@ export async function flowVideoGalleryCandidateInPage(
         return { ok: true, href: location.href, candidate: state.candidate };
     }
     scroller.scrollTop = originalTop;
-    try {
-      scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
-    } catch { /* ignore synthetic scroll event error */ }
+    emitScroll(scroller);
     await new Promise((resolve) => setTimeout(resolve, 60));
   }
   return { ok: false, href: location.href, reason: "candidate_missing" };
@@ -605,30 +626,104 @@ export async function flowVideoAttachmentActionInPage(
     return matchesExpected(keys);
   };
 
-  const selectRow = (row: HTMLElement) => {
-    try {
-      row.scrollIntoView({ block: "nearest", inline: "nearest" });
-    } catch {}
+  const isActive = (row: Element): boolean =>
+    row.getAttribute("aria-selected") === "true" ||
+    row.getAttribute("aria-current") === "true" ||
+    row.getAttribute("data-selected") === "true" ||
+    row.classList.contains("asset-item-active") ||
+    row.classList.contains("selected") ||
+    Boolean(row.querySelector(".asset-item-active, [aria-selected='true'], .selected"));
+
+  const clickRowTarget = (row: HTMLElement) => {
     const target =
       row.querySelector<HTMLElement>(
         "button, [role=button], .asset-item, flow-image-tile",
       ) ?? row;
-    const opts = { bubbles: true, cancelable: true, view: window };
     try {
-      target.dispatchEvent(new PointerEvent("pointerdown", opts));
-    } catch {}
-    try {
-      target.dispatchEvent(new MouseEvent("mousedown", opts));
-    } catch {}
-    try {
-      target.dispatchEvent(new PointerEvent("pointerup", opts));
-    } catch {}
-    try {
-      target.dispatchEvent(new MouseEvent("mouseup", opts));
-    } catch {}
+      target.focus?.({ preventScroll: true });
+    } catch {
+      /* ignore focus error */
+    }
+    const r = target.getBoundingClientRect();
+    const coords =
+      r.width > 0 && r.height > 0
+        ? { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }
+        : {};
+    const ownerView = target.ownerDocument?.defaultView ?? undefined;
+    const baseOpts: PointerEventInit & MouseEventInit = {
+      bubbles: true,
+      cancelable: true,
+      ...coords,
+    };
+    const dispatchMouseLike = (
+      Ctor: (new (type: string, eventInitDict?: PointerEventInit & MouseEventInit) => Event) | undefined,
+      type: string,
+      extra: PointerEventInit & MouseEventInit,
+    ) => {
+      if (!Ctor) return;
+      try {
+        const init = { ...baseOpts, ...extra };
+        let event: Event;
+        if (ownerView) {
+          try {
+            event = new Ctor(type, { ...init, view: ownerView });
+          } catch {
+            event = new Ctor(type, init);
+          }
+        } else {
+          event = new Ctor(type, init);
+        }
+        target.dispatchEvent(event);
+      } catch {
+        /* ignore synthetic event dispatch error */
+      }
+    };
+    const downExtra = { button: 0, buttons: 1 };
+    const upExtra = { button: 0, buttons: 0 };
+    const pointerMeta = { pointerId: 1, pointerType: "mouse", isPrimary: true };
+    const PointerCtor = typeof PointerEvent === "function" ? PointerEvent : undefined;
+    const MouseCtor = typeof MouseEvent === "function" ? MouseEvent : undefined;
+    dispatchMouseLike(PointerCtor, "pointerdown", { ...downExtra, ...pointerMeta });
+    dispatchMouseLike(MouseCtor, "mousedown", downExtra);
+    dispatchMouseLike(PointerCtor, "pointerup", { ...upExtra, ...pointerMeta });
+    dispatchMouseLike(MouseCtor, "mouseup", upExtra);
     try {
       target.click();
-    } catch {}
+    } catch {
+      /* ignore click dispatch error */
+    }
+  };
+
+  const selectRow = async (row: HTMLElement): Promise<HTMLElement> => {
+    const listBefore = visibleListbox();
+    const scrollerBefore = listBefore ? findScroller(listBefore) : undefined;
+    const topBefore = scrollerBefore?.scrollTop;
+    const rectBefore = row.getBoundingClientRect();
+    const scrollerRect = scrollerBefore?.getBoundingClientRect();
+    const needsCentering = Boolean(
+      scrollerRect &&
+      scrollerRect.height > 0 &&
+      (rectBefore.top < scrollerRect.top + 4 || rectBefore.bottom > scrollerRect.bottom - 4),
+    );
+    try {
+      row.scrollIntoView({ block: "center", inline: "nearest" });
+    } catch {
+      /* ignore scrollIntoView error */
+    }
+    const topAfter = scrollerBefore?.scrollTop;
+    const rectAfter = row.getBoundingClientRect();
+    const moved =
+      (topBefore !== undefined && topAfter !== undefined && Math.abs(topAfter - topBefore) > 1) ||
+      Math.abs(rectAfter.top - rectBefore.top) > 2;
+    if (needsCentering || moved) {
+      await wait(140);
+    }
+    const fresh = read();
+    const liveRow =
+      fresh.row ??
+      (row.isConnected && rowMatches(row) ? row : row);
+    clickRowTarget(liveRow);
+    return liveRow;
   };
 
   const anyListbox = () =>
@@ -667,13 +762,6 @@ export async function flowVideoAttachmentActionInPage(
     state: ReturnType<typeof read>,
     matchingRow?: HTMLElement,
   ): FlowVideoPickerDiagnostic => {
-    const isActive = (row: Element): boolean =>
-      row.getAttribute("aria-selected") === "true" ||
-      row.getAttribute("aria-current") === "true" ||
-      row.getAttribute("data-selected") === "true" ||
-      row.classList.contains("asset-item-active") ||
-      row.classList.contains("selected") ||
-      Boolean(row.querySelector(".asset-item-active, [aria-selected='true'], .selected"));
     const row =
       state.row ??
       (matchingRow && rowMatches(matchingRow) ? matchingRow : undefined);
@@ -761,8 +849,9 @@ export async function flowVideoAttachmentActionInPage(
     if (!scroller) return {};
     const originalTop = scroller.scrollTop;
     const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    const step = Math.max(1, Math.floor(scroller.clientHeight * 0.8));
-    const steps = Math.min(12, Math.max(2, Math.ceil(maxTop / step)));
+    if (maxTop <= 0) return {};
+    const step = Math.max(1, Math.floor(scroller.clientHeight * 0.75));
+    const steps = Math.min(48, Math.max(2, Math.ceil(maxTop / step) + 1));
     let ambiguous = false;
     for (let index = 0; index < steps; index++) {
       scroller.scrollTop = Math.round((index * maxTop) / (steps - 1));
@@ -924,23 +1013,41 @@ export async function flowVideoAttachmentActionInPage(
   if (found.ambiguous) return { ok: false, reason: "picker_exact_row_ambiguous" };
   if (!found.row) return { ok: false, reason: "picker_exact_row_missing" };
 
-  // Explicit selection action on found.row (scrolling into view, pointer/mouse events, inner clickable)
-  selectRow(found.row);
-  associateRowAsbTokens(found.row);
+  // Explicit selection action: center if near/outside scroller bounds, settle virtual list, reacquire live row, then click.
+  let activeRow = await selectRow(found.row);
+  associateRowAsbTokens(activeRow);
 
+  let retriedRowSelection = false;
   let selected = read();
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 120; i++) {
     selected = read();
-    if (selected.row) associateRowAsbTokens(selected.row);
+    if (selected.row) {
+      activeRow = selected.row;
+      associateRowAsbTokens(selected.row);
+    }
+    const previewUrl = selected.preview?.currentSrc || selected.preview?.src || undefined;
+    const previewMatches = Boolean(selected.preview && sameAssetUrl(previewUrl));
     if (
-      (selected.row || rowMatches(found.row)) &&
-      selected.preview &&
-      sameAssetUrl(selected.preview.currentSrc || selected.preview.src || undefined) &&
+      (selected.row || rowMatches(activeRow)) &&
+      previewMatches &&
       selected.action.length === 1 &&
       !selected.action[0]!.disabled &&
       selected.action[0]!.getAttribute("aria-disabled") !== "true"
     ) {
       break;
+    }
+    if (
+      i === 10 &&
+      !retriedRowSelection &&
+      !previewMatches &&
+      selected.rows.some(isActive)
+    ) {
+      const candidateRow = selected.row ?? (activeRow.isConnected && rowMatches(activeRow) ? activeRow : undefined);
+      if (candidateRow && !isActive(candidateRow)) {
+        retriedRowSelection = true;
+        activeRow = await selectRow(candidateRow);
+        associateRowAsbTokens(activeRow);
+      }
     }
     await wait(50);
   }
@@ -949,14 +1056,14 @@ export async function flowVideoAttachmentActionInPage(
     !selected.preview ||
     !sameAssetUrl(selected.preview.currentSrc || selected.preview.src || undefined)
   )
-    return { ok: false, reason: "picker_selected_preview_mismatch", diagnostic: pickerDiagnostic(selected, found.row) };
+    return { ok: false, reason: "picker_selected_preview_mismatch", diagnostic: pickerDiagnostic(selected, activeRow) };
   if (
     selected.action.length !== 1 ||
     selected.action[0]!.disabled ||
     selected.action[0]!.getAttribute("aria-disabled") === "true"
   )
     return { ok: false, reason: "picker_add_not_ready" };
-  if (!selected.row && !rowMatches(found.row)) return { ok: false, reason: "picker_exact_row_missing" };
+  if (!selected.row && !rowMatches(activeRow)) return { ok: false, reason: "picker_exact_row_missing" };
   existing = chips();
   if (existing.length) return { ok: false, reason: "chip_conflict_before_add" };
   selected.action[0]!.click();
@@ -1011,6 +1118,27 @@ export function createFlowVideoAttachmentHandler(deps: {
   hasMediaHostPermission?: (permission: string) => Promise<boolean>;
   fetchResource?: typeof fetch;
 }) {
+  const HIDDEN_TAB_PRE_INTENT_REASONS = new Set([
+    "candidate_missing",
+    "candidate_search_incomplete",
+    "reference_detail_not_opened",
+    "reference_detail_image_incomplete",
+    "reference_gallery_restore_failed",
+    "composer_unavailable",
+    "attachment_control_unavailable",
+  ]);
+  async function readTabHidden(tabId: number, documentId: string): Promise<boolean> {
+    try {
+      const check = await deps.scripting.executeScript({
+        target: { tabId, documentIds: [documentId] },
+        world: "ISOLATED",
+        func: () => document.visibilityState === "hidden",
+      });
+      return check[0]?.documentId === documentId && check[0]?.result === true;
+    } catch {
+      return false;
+    }
+  }
   const fetcher = resolveFlowReferenceFetcher(deps.fetchResource);
   type CandidateAcquisition = {
     bytes: Uint8Array;
@@ -1030,6 +1158,7 @@ export function createFlowVideoAttachmentHandler(deps: {
     galleryUrl: string;
     mediaId: string;
     expectedSha256: string;
+    fallbackAcceptSha256?: string;
   }): Promise<CandidateAcquisition> {
     const target = { tabId: input.tabId, documentIds: [input.documentId] };
     const documentOrigin = new URL(input.documentHref).origin;
@@ -1079,6 +1208,7 @@ export function createFlowVideoAttachmentHandler(deps: {
           }
         | undefined;
       let acquired: CandidateAcquisition | undefined;
+      let matchedAcceptCandidate: CandidateAcquisition | undefined;
       let failure: string | undefined;
       let verifiedAsbToken: string | undefined;
       try {
@@ -1194,6 +1324,12 @@ export function createFlowVideoAttachmentHandler(deps: {
       // evaluate the synthesized =s1600-rw representation to record bounded evidence (e.g. HTTP 403) with
       // sourceProvenance "synthesized", remaining safely fail-closed without activating Add.
       if (!failure && acquired && (await sha256Bytes(acquired.bytes)) !== input.expectedSha256) {
+        if (
+          input.fallbackAcceptSha256 &&
+          (await sha256Bytes(acquired.bytes)) === input.fallbackAcceptSha256
+        ) {
+          matchedAcceptCandidate = acquired;
+        }
         let fallbackFailureReason: string | undefined;
         let fallbackDiagnostic: FlowFallbackDiagnostic | undefined;
         const observedRepresentations: FlowObservedRepresentation[] = [];
@@ -1344,6 +1480,19 @@ export function createFlowVideoAttachmentHandler(deps: {
                   ...(payload.redirectOriginValid !== undefined ? { redirectOriginValid: payload.redirectOriginValid } : {}),
                 };
                 break;
+              } else if (
+                input.fallbackAcceptSha256 &&
+                candSha === input.fallbackAcceptSha256 &&
+                !matchedAcceptCandidate
+              ) {
+                matchedAcceptCandidate = {
+                  bytes: candBytes,
+                  mimeType: payload.mimeType,
+                  width: payload.width,
+                  height: payload.height,
+                  route: "verified_document_same_origin",
+                  attemptedRepresentation: "observed_dom_candidate",
+                };
               }
             } else {
               const reason = payload?.code && /^[a-z0-9_]{1,64}$/.test(payload.code) ? payload.code : "candidate_capture_failed";
@@ -1447,6 +1596,20 @@ export function createFlowVideoAttachmentHandler(deps: {
                   };
                 } else {
                   fallbackFailureReason = "webp_sha256_mismatch";
+                  if (
+                    input.fallbackAcceptSha256 &&
+                    webpSha === input.fallbackAcceptSha256 &&
+                    !matchedAcceptCandidate
+                  ) {
+                    matchedAcceptCandidate = {
+                      bytes: webpBytes,
+                      mimeType: payload.mimeType,
+                      width: payload.width,
+                      height: payload.height,
+                      route: "verified_document_same_origin",
+                      attemptedRepresentation: "asb_webp_s1600_rw",
+                    };
+                  }
                 }
               } else {
                 const code = payload?.code;
@@ -1560,8 +1723,20 @@ export function createFlowVideoAttachmentHandler(deps: {
                 ...(gallery.width ? { width: gallery.width } : {}),
                 ...(gallery.height ? { height: gallery.height } : {}),
               };
-            } else if (!fallbackFailureReason) {
-              fallbackFailureReason = "gallery_sha256_mismatch";
+            } else {
+              if (
+                input.fallbackAcceptSha256 &&
+                gallerySha === input.fallbackAcceptSha256 &&
+                !matchedAcceptCandidate
+              ) {
+                matchedAcceptCandidate = {
+                  ...gallery,
+                  attemptedRepresentation: "gallery_tile",
+                };
+              }
+              if (!fallbackFailureReason) {
+                fallbackFailureReason = "gallery_sha256_mismatch";
+              }
             }
           } catch (error) {
             if (error instanceof Error && error.message === "target_changed") throw error;
@@ -1587,12 +1762,21 @@ export function createFlowVideoAttachmentHandler(deps: {
         }
 
         if ((await sha256Bytes(acquired.bytes)) !== input.expectedSha256) {
+          if (
+            input.fallbackAcceptSha256 &&
+            (await sha256Bytes(acquired.bytes)) === input.fallbackAcceptSha256
+          ) {
+            matchedAcceptCandidate = acquired;
+          }
           if (fallbackFailureReason) {
             acquired.representationFailureReason = fallbackFailureReason;
           }
           if (fallbackDiagnostic) {
             fallbackDiagnostic.observedRepresentations = observedRepresentations.slice(0, 10);
             acquired.fallbackDiagnostic = fallbackDiagnostic;
+          }
+          if (input.fallbackAcceptSha256 && matchedAcceptCandidate) {
+            return matchedAcceptCandidate;
           }
         } else if (fallbackDiagnostic) {
           acquired.fallbackDiagnostic = fallbackDiagnostic;
@@ -1960,27 +2144,51 @@ export function createFlowVideoAttachmentHandler(deps: {
     };
   }
 
-  async function inspectReferenceBytes(preparedBatchId: string, itemId: string) {
+  async function inspectPreIntentCandidate(options: {
+    preparedBatchId: string;
+    itemId: string;
+    requireCandidateBytesMismatch?: boolean;
+    requireNoOperation?: boolean;
+    requireUniqueReferenceId?: boolean;
+    expectedSavedSha256?: string;
+    verifyCanonicalSource?: boolean;
+    fallbackAcceptSha256?: string;
+  }) {
+    const { preparedBatchId, itemId } = options;
     const queueRaw = await deps.repositories.getFlowVideoQueue(`flow-video:${preparedBatchId}`);
     const queue = FlowVideoQueueRecordSchema.safeParse(queueRaw);
     const queueItem = queue.success ? queue.data.items.find((entry) => entry.itemId === itemId) : undefined;
     if (
       !queue.success || queue.data.preparedBatchId !== preparedBatchId ||
-      !queueItem || queueItem.state !== "failed" || !isFlowVideoPreIntentReferenceReason(queueItem.reason)
-    ) return { status: "blocked", reason: "candidate_mismatch_queue_item_required" };
+      !queueItem || queueItem.state !== "failed" || !isFlowVideoPreIntentReferenceReason(queueItem.reason) ||
+      (options.requireCandidateBytesMismatch && queueItem.reason !== "candidate_bytes_mismatch")
+    ) return { status: "blocked" as const, reason: "candidate_mismatch_queue_item_required" };
 
     const batchResult = PreparedVideoBatchRecordSchema.safeParse(
       await deps.repositories.getPreparedVideoBatchById(preparedBatchId),
     );
     if (!batchResult.success || batchResult.data.id !== preparedBatchId || batchResult.data.destination !== "Flow")
-      return { status: "blocked", reason: "prepared_flow_item_required" };
+      return { status: "blocked" as const, reason: "prepared_flow_item_required" };
     const batch = batchResult.data;
     const item = batch.items.find((entry) => entry.itemId === itemId);
-    if (!item || item.reference.referenceId !== queueItem.referenceId || item.contentHash !== queueItem.promptHash)
-      return { status: "blocked", reason: "prepared_reference_binding_mismatch" };
+    if (
+      !item ||
+      item.reference.referenceId !== queueItem.referenceId ||
+      item.contentHash !== queueItem.promptHash ||
+      (options.expectedSavedSha256 !== undefined && item.reference.sha256 !== options.expectedSavedSha256)
+    )
+      return { status: "blocked" as const, reason: "prepared_reference_binding_mismatch" };
+    if (
+      options.requireUniqueReferenceId &&
+      batch.items.filter((entry) => entry.reference.referenceId === item.reference.referenceId).length !== 1
+    )
+      return { status: "blocked" as const, reason: "shared_reference_id_not_recoverable" };
+
     const operation = await deps.repositories.getFlowVideoAttachmentOperation(operationId(preparedBatchId, itemId));
+    if (options.requireNoOperation && operation !== undefined)
+      return { status: "blocked" as const, reason: "failed_item_has_existing_operation" };
     if (operation && (operation.referenceId !== item.reference.referenceId || operation.videoGeneration))
-      return { status: "blocked", reason: "attachment_operation_binding_mismatch" };
+      return { status: "blocked" as const, reason: "attachment_operation_binding_mismatch" };
 
     const pinned = await deps.repositories.getReferenceById(item.reference.referenceId);
     if (
@@ -1989,12 +2197,13 @@ export function createFlowVideoAttachmentHandler(deps: {
       pinned.sha256 !== item.reference.sha256 || pinned.mimeType !== item.reference.mimeType ||
       pinned.byteSize !== item.reference.byteSize || pinned.width !== item.reference.width ||
       pinned.height !== item.reference.height ||
+      (options.verifyCanonicalSource && !pinned.providerAssetId) ||
       (queueItem.byteMismatchDiagnostic !== undefined && pinned.providerAssetId !== queueItem.byteMismatchDiagnostic.candidateMediaId)
-    ) return { status: "blocked", reason: "pinned_reference_mismatch" };
+    ) return { status: "blocked" as const, reason: "pinned_reference_mismatch" };
     const savedBytes = new Uint8Array(await pinned.bytes.arrayBuffer());
     const savedBytesSha256 = await sha256Bytes(savedBytes);
     if (savedBytes.byteLength !== item.reference.byteSize || savedBytesSha256 !== item.reference.sha256)
-      return { status: "blocked", reason: "reference_bytes_corrupt" };
+      return { status: "blocked" as const, reason: "reference_bytes_corrupt" };
 
     await deps.revalidate();
     const selected = await deps.repositories.getSelectedTarget("Flow");
@@ -2006,28 +2215,32 @@ export function createFlowVideoAttachmentHandler(deps: {
     // Each gate returns a distinct read-only code so the dashboard reports the
     // exact binding that changed instead of the old umbrella `target_changed`.
     if (!selected || selected.verification !== "verified" || !binding || !binding.documentId)
-      return { status: "blocked", reason: "inspection_target_unverified" };
+      return { status: "blocked" as const, reason: "inspection_target_unverified" };
     if (
       selected.tabId !== batch.target.tabId ||
       selected.canonicalTarget !== batch.target.canonicalTarget ||
       binding.provider !== "Flow" ||
       binding.tabId !== selected.tabId ||
       binding.canonicalTarget !== selected.canonicalTarget
-    ) return { status: "blocked", reason: "inspection_selection_changed" };
+    ) return { status: "blocked" as const, reason: "inspection_selection_changed" };
     if (binding.projectId !== batch.target.projectId)
-      return { status: "blocked", reason: "inspection_project_changed" };
+      return { status: "blocked" as const, reason: "inspection_project_changed" };
     if (binding.extensionBuildId !== BUILD_ID || binding.extensionProtocolVersion !== PROTOCOL_VERSION)
-      return { status: "blocked", reason: "inspection_extension_build_changed" };
+      return { status: "blocked" as const, reason: "inspection_extension_build_changed" };
     if (binding.connectorBuildId !== BUILD_ID || binding.connectorProtocolVersion !== CONNECTOR_PROTOCOL_VERSION)
-      return { status: "blocked", reason: "inspection_connector_build_changed" };
-    if (pinned.tabId !== selected.tabId || pinned.flowProjectId !== binding.projectId)
-      return { status: "blocked", reason: "inspection_pin_binding_changed" };
+      return { status: "blocked" as const, reason: "inspection_connector_build_changed" };
+    if (
+      pinned.tabId !== selected.tabId ||
+      pinned.flowProjectId !== binding.projectId ||
+      (options.verifyCanonicalSource && pinned.canonicalTarget !== selected.canonicalTarget)
+    )
+      return { status: "blocked" as const, reason: "inspection_pin_binding_changed" };
     const tab = await deps.getTab(selected.tabId);
     const route = flowTabFromUrl(selected.tabId, "Flow", tab.url);
     if (!route || route.projectId !== binding.projectId || route.canonicalTarget !== selected.canonicalTarget)
-      return { status: "blocked", reason: "inspection_route_changed" };
+      return { status: "blocked" as const, reason: "inspection_route_changed" };
     if (!isBoundFlowProjectGalleryUrl(tab.url, binding.projectId))
-      return { status: "blocked", reason: "gallery_root_required" };
+      return { status: "blocked" as const, reason: "gallery_root_required" };
     const resolveCandidate = () =>
       resolveGalleryCandidate({
         tabId: selected.tabId,
@@ -2040,7 +2253,21 @@ export function createFlowVideoAttachmentHandler(deps: {
     try { resolved = await resolveCandidate(); }
     catch (error) {
       const raw = error instanceof Error ? error.message : "";
-      return { status: "blocked", reason: raw === "target_changed" ? "inspection_candidate_document_changed" : /^[a-z0-9_]{1,64}$/.test(raw) ? raw : "candidate_resolution_failed" };
+      return { status: "blocked" as const, reason: raw === "target_changed" ? "inspection_candidate_document_changed" : /^[a-z0-9_]{1,64}$/.test(raw) ? raw : "candidate_resolution_failed" };
+    }
+    let verifiedResourceSha256: string | undefined;
+    if (options.verifyCanonicalSource) {
+      let resourceKey: string;
+      try {
+        resourceKey = flowReferenceResource(resolved.candidate.url, pinned.providerAssetId!).resourceKey;
+      } catch (error) {
+        const raw = error instanceof Error ? error.message : "";
+        return {
+          status: "blocked" as const,
+          reason: /^[a-z0-9_]{1,64}$/.test(raw) ? raw : "reference_source_invalid",
+        };
+      }
+      verifiedResourceSha256 = await sha256Hex(resourceKey);
     }
     let acquired: CandidateAcquisition;
     try {
@@ -2048,23 +2275,24 @@ export function createFlowVideoAttachmentHandler(deps: {
         tabId: selected.tabId, documentId: binding.documentId, projectId: binding.projectId,
         documentHref: resolved.href, galleryUrl: resolved.candidate.url!, mediaId: pinned.providerAssetId!,
         expectedSha256: item.reference.sha256,
+        ...(options.fallbackAcceptSha256 ? { fallbackAcceptSha256: options.fallbackAcceptSha256 } : {}),
       });
     } catch (error) {
       const raw = error instanceof Error ? error.message : "";
       const reason = raw === "target_changed" ? "inspection_reference_document_changed"
         : ACQUISITION_REASONS.has(raw) ? raw
         : /^[a-z0-9_]{1,64}$/.test(raw) ? raw : "reference_resource_failed";
-      return { status: "blocked", reason };
+      return { status: "blocked" as const, reason };
     }
     const bytes = acquired.bytes;
     const mimeType = acquired.mimeType;
     const width = acquired.width;
     const height = acquired.height;
     if (!/^(image\/(jpeg|png|webp|avif|gif))$/.test(mimeType))
-      return { status: "blocked", reason: "reference_format_unsupported" };
+      return { status: "blocked" as const, reason: "reference_format_unsupported" };
     const actualSha256 = await sha256Bytes(bytes);
     try { await resolveCandidate(); }
-    catch (error) { return { status: "blocked", reason: error instanceof Error && /^[a-z0-9_]{1,64}$/.test(error.message) ? error.message : "candidate_revalidation_failed" }; }
+    catch (error) { return { status: "blocked" as const, reason: error instanceof Error && /^[a-z0-9_]{1,64}$/.test(error.message) ? error.message : "candidate_revalidation_failed" }; }
     await deps.revalidate();
     const latestQueue = FlowVideoQueueRecordSchema.safeParse(await deps.repositories.getFlowVideoQueue(`flow-video:${preparedBatchId}`));
     const latestItem = latestQueue.success ? latestQueue.data.items.find((entry) => entry.itemId === itemId) : undefined;
@@ -2075,6 +2303,7 @@ export function createFlowVideoAttachmentHandler(deps: {
     if (
       !latestQueue.success || latestQueue.data.revision !== queue.data.revision || !latestItem ||
       latestItem.state !== "failed" || !isFlowVideoPreIntentReferenceReason(latestItem.reason) ||
+      (options.requireCandidateBytesMismatch && latestItem.reason !== "candidate_bytes_mismatch") ||
       latestItem.referenceId !== item.reference.referenceId || latestItem.promptHash !== item.contentHash ||
       latestTarget?.verification !== "verified" || latestTarget.tabId !== selected.tabId ||
       latestTarget.canonicalTarget !== selected.canonicalTarget || !latestBinding || latestBinding.provider !== "Flow" ||
@@ -2084,9 +2313,9 @@ export function createFlowVideoAttachmentHandler(deps: {
       latestBinding.extensionProtocolVersion !== PROTOCOL_VERSION || latestBinding.connectorProtocolVersion !== CONNECTOR_PROTOCOL_VERSION ||
       !latestRoute || latestRoute.projectId !== binding.projectId || latestRoute.canonicalTarget !== selected.canonicalTarget ||
       !isBoundFlowProjectGalleryUrl(latestTab.url, binding.projectId)
-    ) return { status: "blocked", reason: "inspection_binding_changed" };
+    ) return { status: "blocked" as const, reason: "inspection_binding_changed" };
     if (latestBinding.documentId !== binding.documentId)
-      return { status: "blocked", reason: "inspection_document_changed" };
+      return { status: "blocked" as const, reason: "inspection_document_changed" };
     const diagnostic = ReferenceByteComparisonDiagnosticSchema.safeParse({
       stage: "read_only_reference_inspection", acquisitionRoute: acquired.route,
       preparedSha256: item.reference.sha256, metadataSha256: pinned.sha256, savedBytesSha256,
@@ -2098,8 +2327,112 @@ export function createFlowVideoAttachmentHandler(deps: {
       ...(acquired.representationFailureReason ? { representationFailureReason: acquired.representationFailureReason } : {}),
       ...(acquired.fallbackDiagnostic ? { fallbackDiagnostic: acquired.fallbackDiagnostic } : {}),
     });
-    if (!diagnostic.success) return { status: "blocked", reason: "inspection_diagnostic_invalid" };
-    return { status: "inspected", matches: item.reference.sha256 === actualSha256, diagnostic: diagnostic.data };
+    if (!diagnostic.success) return { status: "blocked" as const, reason: "inspection_diagnostic_invalid" };
+    return {
+      status: "ok" as const,
+      bytes,
+      actualSha256,
+      mimeType,
+      width,
+      height,
+      route: acquired.route,
+      documentId: latestBinding.documentId,
+      pinned,
+      ...(verifiedResourceSha256 ? { verifiedResourceSha256 } : {}),
+      batch,
+      item,
+      queue: latestQueue.data,
+      diagnostic: diagnostic.data,
+    };
+  }
+
+  async function inspectReferenceBytes(preparedBatchId: string, itemId: string) {
+    const result = await inspectPreIntentCandidate({ preparedBatchId, itemId });
+    if (result.status !== "ok") return result;
+    return {
+      status: "inspected",
+      matches: result.item.reference.sha256 === result.actualSha256,
+      diagnostic: result.diagnostic,
+    };
+  }
+
+  async function captureUpdatedSameIdentityReferenceBytes(input: {
+    preparedBatchId: string;
+    itemId: string;
+    expectedSavedSha256: string;
+    expectedCandidateSha256: string;
+  }) {
+    const result = await inspectPreIntentCandidate({
+      preparedBatchId: input.preparedBatchId,
+      itemId: input.itemId,
+      requireCandidateBytesMismatch: true,
+      requireNoOperation: true,
+      requireUniqueReferenceId: true,
+      expectedSavedSha256: input.expectedSavedSha256,
+      verifyCanonicalSource: true,
+      fallbackAcceptSha256: input.expectedCandidateSha256,
+    });
+    if (result.status !== "ok") return result;
+    const { bytes, actualSha256, mimeType, item, diagnostic } = result;
+    if (mimeType !== result.pinned.mimeType) {
+      return { status: "blocked" as const, reason: "reference_mime_mismatch", diagnostic };
+    }
+    if (!flowReferenceSignatureValid(mimeType, bytes)) {
+      return { status: "blocked" as const, reason: "reference_signature_invalid", diagnostic };
+    }
+    if (bytes.byteLength <= 0 || bytes.byteLength > MAX_REFERENCE_CAPTURE_BYTES) {
+      return { status: "blocked" as const, reason: "reference_bytes_size_invalid", diagnostic };
+    }
+    let resolvedWidth = result.width;
+    let resolvedHeight = result.height;
+    if ((!resolvedWidth || !resolvedHeight) && typeof createImageBitmap === "function") {
+      const controller = new AbortController();
+      try {
+        const bitmap = await decodeFlowReferenceImage(bytes, mimeType, controller.signal);
+        try {
+          resolvedWidth = bitmap.width;
+          resolvedHeight = bitmap.height;
+        } finally {
+          bitmap.close();
+        }
+      } catch {
+        return { status: "blocked" as const, reason: "reference_dimensions_mismatch", diagnostic };
+      }
+    }
+    if (
+      !resolvedWidth ||
+      !resolvedHeight ||
+      resolvedWidth !== item.reference.width ||
+      resolvedHeight !== item.reference.height
+    ) {
+      return { status: "blocked" as const, reason: "reference_dimensions_mismatch", diagnostic };
+    }
+    if (actualSha256 === input.expectedSavedSha256) {
+      return { status: "blocked" as const, reason: "reference_bytes_already_match", diagnostic };
+    }
+    if (actualSha256 !== input.expectedCandidateSha256) {
+      return { status: "blocked" as const, reason: "candidate_bytes_changed_since_diagnostic", diagnostic };
+    }
+    const acquisitionProvenance: "verified_flow_document_same_origin_fetch" | "verified_flow_document_extension_fetch" =
+      result.route === "verified_document_same_origin"
+        ? "verified_flow_document_same_origin_fetch"
+        : "verified_flow_document_extension_fetch";
+    return {
+      status: "captured" as const,
+      bytes,
+      sha256: actualSha256,
+      mimeType: result.pinned.mimeType,
+      byteSize: bytes.byteLength,
+      width: resolvedWidth,
+      height: resolvedHeight,
+      documentId: result.documentId,
+      ...(result.verifiedResourceSha256 ? { observedSourceSha256: result.verifiedResourceSha256 } : {}),
+      acquisitionProvenance,
+      pinned: result.pinned,
+      batch: result.batch,
+      item: result.item,
+      queue: result.queue,
+    };
   }
 
   async function attach(preparedBatchId: string, itemId: string) {
@@ -2221,13 +2554,20 @@ export function createFlowVideoAttachmentHandler(deps: {
         mediaId: pinned.providerAssetId!,
       });
     } catch (error) {
+      const reason =
+        error instanceof Error &&
+        /^[a-z0-9_]{1,64}$/.test(error.message)
+          ? error.message
+          : "candidate_resolution_failed";
+      if (
+        HIDDEN_TAB_PRE_INTENT_REASONS.has(reason) &&
+        (await readTabHidden(selected.tabId, binding.documentId))
+      ) {
+        return { status: "waiting_for_tab", reason: "flow_waiting_for_tab" };
+      }
       return {
         status: "blocked",
-        reason:
-          error instanceof Error &&
-          /^[a-z0-9_]{1,64}$/.test(error.message)
-            ? error.message
-            : "candidate_resolution_failed",
+        reason,
       };
     }
     const candidate = resolved.candidate;
@@ -2241,6 +2581,12 @@ export function createFlowVideoAttachmentHandler(deps: {
     } catch (error) {
       const raw = error instanceof Error ? error.message : "reference_resource_failed";
       const reason = ACQUISITION_REASONS.has(raw) || /^[a-z0-9_]{1,64}$/.test(raw) ? raw : "reference_resource_failed";
+      if (
+        HIDDEN_TAB_PRE_INTENT_REASONS.has(reason) &&
+        (await readTabHidden(selected.tabId, binding.documentId))
+      ) {
+        return { status: "waiting_for_tab", reason: "flow_waiting_for_tab" };
+      }
       return { status: "blocked", stage: "reference_byte_acquisition", reason };
     }
     const bytes = acquired.bytes;
@@ -2304,15 +2650,20 @@ export function createFlowVideoAttachmentHandler(deps: {
         stage: "attachment_structure_preflight",
         reason: "target_changed",
       };
-    if (!composerState?.ok)
+    if (!composerState?.ok) {
+      const reason =
+        composerState?.reason === "attachment_control_unavailable"
+          ? "attachment_control_unavailable"
+          : "composer_unavailable";
+      if (await readTabHidden(selected.tabId, binding.documentId)) {
+        return { status: "waiting_for_tab", reason: "flow_waiting_for_tab" };
+      }
       return {
         status: "blocked",
         stage: "attachment_structure_preflight",
-        reason:
-          composerState?.reason === "attachment_control_unavailable"
-            ? "attachment_control_unavailable"
-            : "composer_unavailable",
+        reason,
       };
+    }
     await deps.revalidate();
     const fresh = await deps.repositories.getSelectedTarget("Flow");
     const freshTab = await deps.getTab(selected.tabId);
@@ -2443,6 +2794,37 @@ export function createFlowVideoAttachmentHandler(deps: {
       failureReason === "picker_selected_preview_mismatch" && parsedPickerDiagnostic?.success
         ? parsedPickerDiagnostic.data
         : undefined;
+    const isPickerHiddenPreAdd = isFlowVideoPickerPreAddReason(failureReason);
+    const isExistingChipHiddenPreAdd =
+      failureReason === "existing_chip_identity_unreadable" ||
+      failureReason === "existing_chip_not_ready";
+    if (
+      (isPickerHiddenPreAdd || isExistingChipHiddenPreAdd) &&
+      (await readTabHidden(selected.tabId, binding.documentId))
+    ) {
+      await deps.repositories.putFlowVideoAttachmentOperation({
+        ...op,
+        status: "blocked",
+        reason: "pre_add_failure_reconciled",
+        updatedAt: failedAt,
+        preAddReconciliationEvidence: {
+          priorStatus: "uncertain",
+          priorReason: failureReason,
+          priorUpdatedAt: failedAt,
+          producer: isPickerHiddenPreAdd
+            ? ("picker_failure_before_add_activation" as const)
+            : ("existing_chip_failure_before_picker" as const),
+          addClickAttempted: false as const,
+          reconciledAt: failedAt,
+        },
+      });
+      return {
+        status: "waiting_for_tab",
+        reason: "flow_waiting_for_tab",
+        ...(existingChipDiagnostic ? { existingChipDiagnostic } : {}),
+        ...(pickerDiagnostic ? { pickerDiagnostic } : {}),
+      };
+    }
     await deps.repositories.putFlowVideoAttachmentOperation({
       ...op,
       status: "uncertain",
@@ -2483,5 +2865,12 @@ export function createFlowVideoAttachmentHandler(deps: {
       ...(pickerDiagnostic ? { pickerDiagnostic } : {}),
     };
   }
-  return { attach, inspectReferenceBytes, status, verifyAttachedReference, reconcilePreClickFailure };
+  return {
+    attach,
+    inspectReferenceBytes,
+    captureUpdatedSameIdentityReferenceBytes,
+    status,
+    verifyAttachedReference,
+    reconcilePreClickFailure,
+  };
 }

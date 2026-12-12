@@ -1145,33 +1145,42 @@ describe("production Flow video attachment picker action", () => {
   });
 
   it("distinguishes a mismatched selected preview and an Add control that is not ready", async () => {
-    const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
-    const galleryUrl = "https://flow.google.com/asb/shot-two-gallery-representation";
-    const build = (previewUrl: string, disabled: boolean) => {
-      const doc = install(`<flow-base-prompt-box><button aria-label="Add ingredients to the prompt box">Open picker</button></flow-base-prompt-box>`);
-      doc.querySelector("button[aria-label='Add ingredients to the prompt box']")!.addEventListener("click", () => {
-        const section = doc.createElement("section");
-        section.innerHTML = `<div role="listbox" aria-label="Asset list"><button role="option" class="asset-item"><img class="asset-thumbnail-image" src="${galleryUrl}"></button></div><aside><img class="detail-preview-image" alt="Preview of selected asset" src="${previewUrl}"><button class="add-to-prompt" ${disabled ? "disabled" : ""}>Add to prompt</button></aside>`;
-        doc.body.append(section);
-        sizeElements(doc);
+    vi.useFakeTimers();
+    try {
+      const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
+      const galleryUrl = "https://flow.google.com/asb/shot-two-gallery-representation";
+      const build = (previewUrl: string, disabled: boolean) => {
+        const doc = install(`<flow-base-prompt-box><button aria-label="Add ingredients to the prompt box">Open picker</button></flow-base-prompt-box>`);
+        doc.querySelector("button[aria-label='Add ingredients to the prompt box']")!.addEventListener("click", () => {
+          const section = doc.createElement("section");
+          section.innerHTML = `<div role="listbox" aria-label="Asset list"><button role="option" class="asset-item"><img class="asset-thumbnail-image" src="${galleryUrl}"></button></div><aside><img class="detail-preview-image" alt="Preview of selected asset" src="${previewUrl}"><button class="add-to-prompt" ${disabled ? "disabled" : ""}>Add to prompt</button></aside>`;
+          doc.body.append(section);
+          sizeElements(doc);
+        });
+        return doc;
+      };
+      build("https://flow.google.com/asb/wrong", false);
+      const mismatchPending = flowVideoAttachmentActionInPage(id, galleryUrl);
+      await vi.advanceTimersByTimeAsync(7_000);
+      expect(await mismatchPending).toMatchObject({
+        ok: false,
+        reason: "picker_selected_preview_mismatch",
+        diagnostic: {
+          producer: "picker_selected_preview_check_before_add",
+          previewMatchesExpected: false,
+        },
       });
-      return doc;
-    };
-    build("https://flow.google.com/asb/wrong", false);
-    expect(await flowVideoAttachmentActionInPage(id, galleryUrl)).toMatchObject({
-      ok: false,
-      reason: "picker_selected_preview_mismatch",
-      diagnostic: {
-        producer: "picker_selected_preview_check_before_add",
-        previewMatchesExpected: false,
-      },
-    });
-    build(galleryUrl, true);
-    expect(await flowVideoAttachmentActionInPage(id, galleryUrl)).toMatchObject({
-      ok: false,
-      reason: "picker_add_not_ready",
-    });
-  }, 10_000);
+      build(galleryUrl, true);
+      const notReadyPending = flowVideoAttachmentActionInPage(id, galleryUrl);
+      await vi.advanceTimersByTimeAsync(7_000);
+      expect(await notReadyPending).toMatchObject({
+        ok: false,
+        reason: "picker_add_not_ready",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("waits for an asynchronously mounted picker before resolving the exact row", async () => {
     const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
@@ -1889,22 +1898,29 @@ describe("production Flow video attachment picker action", () => {
       sizeElements(doc);
     });
 
-    const result = await flowVideoAttachmentActionInPage(id, galleryUrl);
-    expect(result).toMatchObject({
-      ok: false,
-      reason: "picker_selected_preview_mismatch",
-      diagnostic: {
-        producer: "picker_selected_preview_check_before_add",
-        expectedHasMediaUuid: true,
-        expectedHasAsbToken: true,
-        previewMatchesExpected: false,
-        previewIdentityKind: "asb",
-        rowCount: 1,
-      },
-    });
-    expect(addClick).not.toHaveBeenCalled();
-    expect(doc.querySelector("button[aria-label='Ingredient']")).toBeNull();
-  }, 10_000);
+    vi.useFakeTimers();
+    try {
+      const pending = flowVideoAttachmentActionInPage(id, galleryUrl);
+      await vi.advanceTimersByTimeAsync(7_000);
+      const result = await pending;
+      expect(result).toMatchObject({
+        ok: false,
+        reason: "picker_selected_preview_mismatch",
+        diagnostic: {
+          producer: "picker_selected_preview_check_before_add",
+          expectedHasMediaUuid: true,
+          expectedHasAsbToken: true,
+          previewMatchesExpected: false,
+          previewIdentityKind: "asb",
+          rowCount: 1,
+        },
+      });
+      expect(addClick).not.toHaveBeenCalled();
+      expect(doc.querySelector("button[aria-label='Ingredient']")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("normalizes legitimate =s... size suffix on matching /asb token but rejects different token", async () => {
     const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
@@ -1960,16 +1976,23 @@ describe("production Flow video attachment picker action", () => {
       sizeElements(differentDoc);
     });
 
-    const failResult = await flowVideoAttachmentActionInPage(id, galleryUrl);
-    expect(failResult).toMatchObject({
-      ok: false,
-      reason: "picker_selected_preview_mismatch",
-      diagnostic: {
-        producer: "picker_selected_preview_check_before_add",
-        previewMatchesExpected: false,
-      },
-    });
-  }, 10_000);
+    vi.useFakeTimers();
+    try {
+      const failPending = flowVideoAttachmentActionInPage(id, galleryUrl);
+      await vi.advanceTimersByTimeAsync(7_000);
+      const failResult = await failPending;
+      expect(failResult).toMatchObject({
+        ok: false,
+        reason: "picker_selected_preview_mismatch",
+        diagnostic: {
+          producer: "picker_selected_preview_check_before_add",
+          previewMatchesExpected: false,
+        },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("resolves row and preview when gallery URL has /u/0/ account prefix", async () => {
     const id = "e4f7a637-29cb-4c5b-9d41-382a51f893e1";
@@ -2047,6 +2070,249 @@ describe("production Flow video attachment picker action", () => {
 
     const result = await flowVideoAttachmentActionInPage(id, galleryUrl);
     expect(result).toEqual({ ok: true, already: false });
+  });
+  it("waits past 2,000ms for a slow picker detail preview transition and attaches once exact identity settles", async () => {
+    vi.useFakeTimers();
+    try {
+      const id = "e4f7a637-29cb-4c5b-9d41-382a51f893e1";
+      const prevToken = "previous-shot-preview-token";
+      const nextToken = "mist-wrapped-amazon-token";
+      const galleryUrl = `https://flow.google.com/asb/${nextToken}=s1600-rw`;
+      let addClicks = 0;
+      const doc = install(composer());
+      const openBtn = doc.querySelector<HTMLButtonElement>("button[aria-label='Add ingredients to the prompt box']")!;
+      openBtn.addEventListener("click", () => {
+        const section = doc.createElement("section");
+        section.innerHTML = `
+          <div role="listbox" aria-label="Asset list">
+            <button role="option" class="asset-item" data-media-id="${id}">
+              <img class="asset-thumbnail-image" src="https://flow.google.com/asb/${nextToken}=s200">
+            </button>
+          </div>
+          <aside>
+            <img class="detail-preview-image" alt="Preview of selected asset" src="https://flow.google.com/asb/${prevToken}=s800">
+            <button class="add-to-prompt" disabled>Add to prompt</button>
+          </aside>
+        `;
+        section.querySelector<HTMLButtonElement>("button.asset-item")!.addEventListener("click", () => {
+          setTimeout(() => {
+            const preview = section.querySelector<HTMLImageElement>("img.detail-preview-image")!;
+            preview.src = `https://flow.google.com/asb/${nextToken}=s800`;
+            const add = section.querySelector<HTMLButtonElement>("button.add-to-prompt")!;
+            add.disabled = false;
+            sizeElements(doc);
+          }, 3_500);
+        });
+        section.querySelector("button.add-to-prompt")!.addEventListener("click", () => {
+          addClicks++;
+          const chip = doc.createElement("button");
+          chip.setAttribute("aria-label", "Ingredient");
+          chip.setAttribute("aria-busy", "false");
+          chip.innerHTML = `<img alt="Ingredient image" src="https://flow.google.com/asb/${nextToken}=s1600-rw">`;
+          doc.querySelector("flow-base-prompt-box")!.append(chip);
+          sizeElements(doc);
+        });
+        doc.body.append(section);
+        sizeElements(doc);
+      });
+
+      const pending = flowVideoAttachmentActionInPage(id, galleryUrl);
+      await vi.advanceTimersByTimeAsync(4_500);
+      await expect(pending).resolves.toEqual({ ok: true, already: false });
+      expect(addClicks).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("scans virtualized Asset Picker beyond 12 steps with overlapping viewports so mid-list rows are not skipped", async () => {
+    vi.useFakeTimers();
+    try {
+      const id = "e4f7a637-29cb-4c5b-9d41-382a51f893e1";
+      const token = "deep-virtual-picker-row";
+      const galleryUrl = `https://flow.google.com/asb/${token}=s1600-rw`;
+      let addClicks = 0;
+      const doc = install(composer());
+      const openBtn = doc.querySelector<HTMLButtonElement>("button[aria-label='Add ingredients to the prompt box']")!;
+      openBtn.addEventListener("click", () => {
+        const viewport = doc.createElement("cdk-virtual-scroll-viewport");
+        viewport.style.overflowY = "auto";
+        Object.defineProperty(viewport, "clientHeight", { configurable: true, value: 500 });
+        Object.defineProperty(viewport, "scrollHeight", { configurable: true, value: 10_000 });
+        const list = doc.createElement("div");
+        list.setAttribute("role", "listbox");
+        list.setAttribute("aria-label", "Asset list");
+        list.getBoundingClientRect = viewport.getBoundingClientRect;
+        viewport.append(list);
+        const section = doc.createElement("section");
+        section.innerHTML = `<aside></aside>`;
+        section.prepend(viewport);
+        doc.body.append(section);
+        sizeElements(doc);
+
+        let top = 0;
+        let selectedTarget = false;
+        Object.defineProperty(viewport, "scrollTop", {
+          configurable: true,
+          get: () => top,
+          set: (value: number) => {
+            top = value;
+            list.replaceChildren();
+            // Window width 300px (< old 10,000/11 = 909px jump, but covered by <= 375px overlapping steps)
+            if (value >= 5_100 && value <= 5_400) {
+              const row = doc.createElement("button");
+              row.setAttribute("role", "option");
+              row.className = "asset-item";
+              row.setAttribute("data-media-id", id);
+              row.innerHTML = `<img class="asset-thumbnail-image" src="https://flow.google.com/asb/${token}=s200">`;
+              row.addEventListener("click", () => {
+                if (selectedTarget) return;
+                selectedTarget = true;
+                const preview = doc.createElement("img");
+                preview.className = "detail-preview-image";
+                preview.alt = "Preview of selected asset";
+                preview.src = `https://flow.google.com/asb/${token}=s800`;
+                const add = doc.createElement("button");
+                add.className = "add-to-prompt";
+                add.textContent = "Add to prompt";
+                add.addEventListener("click", () => {
+                  addClicks++;
+                  const chip = doc.createElement("button");
+                  chip.setAttribute("aria-label", "Ingredient");
+                  chip.setAttribute("aria-busy", "false");
+                  chip.innerHTML = `<img alt="Ingredient image" src="https://flow.google.com/asb/${token}=s1600-rw">`;
+                  doc.querySelector("flow-base-prompt-box")!.append(chip);
+                  sizeElements(doc);
+                });
+                section.querySelector("aside")!.replaceChildren(preview, add);
+                sizeElements(doc);
+              });
+              list.append(row);
+              sizeElements(doc);
+            }
+          },
+        });
+      });
+
+      const pending = flowVideoAttachmentActionInPage(id, galleryUrl);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(pending).resolves.toEqual({ ok: true, already: false });
+      expect(addClicks).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reacquires a virtualized row recycled during scrollIntoView centering and retries row selection once if another row remains active", async () => {
+    vi.useFakeTimers();
+    try {
+      const id = "e4f7a637-29cb-4c5b-9d41-382a51f893e1";
+      const decoyToken = "default-active-row-4";
+      const targetToken = "shot-4-recycled-target";
+      const galleryUrl = `https://flow.google.com/asb/${targetToken}=s1600-rw`;
+      let addClicks = 0;
+      const doc = install(composer());
+      const openBtn = doc.querySelector<HTMLButtonElement>("button[aria-label='Add ingredients to the prompt box']")!;
+      openBtn.addEventListener("click", () => {
+        const viewport = doc.createElement("cdk-virtual-scroll-viewport");
+        viewport.style.overflowY = "auto";
+        Object.defineProperty(viewport, "clientHeight", { configurable: true, value: 515 });
+        Object.defineProperty(viewport, "scrollHeight", { configurable: true, value: 1824 });
+        viewport.getBoundingClientRect = () => ({
+          x: 0, y: 485, left: 0, top: 485, right: 400, bottom: 1000, width: 400, height: 515, toJSON: () => ({}),
+        });
+        const list = doc.createElement("div");
+        list.setAttribute("role", "listbox");
+        list.setAttribute("aria-label", "Asset list");
+        list.getBoundingClientRect = viewport.getBoundingClientRect;
+        viewport.append(list);
+
+        const decoyRow = doc.createElement("button");
+        decoyRow.setAttribute("role", "option");
+        decoyRow.className = "asset-item asset-item-active";
+        decoyRow.setAttribute("aria-selected", "false");
+        decoyRow.innerHTML = `<img class="asset-thumbnail-image" src="https://flow.google.com/asb/${decoyToken}=s200">`;
+        decoyRow.getBoundingClientRect = () => ({
+          x: 0, y: 677, left: 0, top: 677, right: 350, bottom: 725, width: 350, height: 48, toJSON: () => ({}),
+        });
+
+        let top = 0;
+        Object.defineProperty(viewport, "scrollTop", {
+          configurable: true,
+          get: () => top,
+          set: (value: number) => { top = value; },
+        });
+
+        const section = doc.createElement("section");
+        section.innerHTML = `<aside><img class="detail-preview-image" alt="Preview of Amazon rainforest and winding" src="https://flow.google.com/asb/${decoyToken}=s800"><button class="add-to-prompt">Add to prompt</button></aside>`;
+        section.prepend(viewport);
+        doc.body.append(section);
+
+        const addBtn = section.querySelector<HTMLButtonElement>("button.add-to-prompt")!;
+        const previewImg = section.querySelector<HTMLImageElement>("img.detail-preview-image")!;
+        previewImg.getBoundingClientRect = () => ({
+          x: 420, y: 500, left: 420, top: 500, right: 700, bottom: 750, width: 280, height: 250, toJSON: () => ({}),
+        });
+        addBtn.getBoundingClientRect = () => ({
+          x: 420, y: 800, left: 420, top: 800, right: 560, bottom: 840, width: 140, height: 40, toJSON: () => ({}),
+        });
+        addBtn.addEventListener("click", () => {
+          addClicks++;
+          const chip = doc.createElement("button");
+          chip.setAttribute("aria-label", "Ingredient");
+          chip.setAttribute("aria-busy", "false");
+          chip.innerHTML = `<img alt="Ingredient image" src="https://flow.google.com/asb/${targetToken}=s1600-rw">`;
+          doc.querySelector("flow-base-prompt-box")!.append(chip);
+          sizeElements(doc);
+        });
+
+        let freshClicks = 0;
+        const mountRow = (offscreen: boolean, onClickAccept: boolean) => {
+          const r = doc.createElement("button");
+          r.setAttribute("role", "option");
+          r.className = "asset-item";
+          r.setAttribute("aria-selected", "false");
+          r.innerHTML = `<img class="asset-thumbnail-image" src="https://flow.google.com/asb/${targetToken}=s200">`;
+          r.getBoundingClientRect = () => offscreen
+            ? { x: 0, y: 1109, left: 0, top: 1109, right: 350, bottom: 1157, width: 350, height: 48, toJSON: () => ({}) }
+            : { x: 0, y: 720, left: 0, top: 720, right: 350, bottom: 768, width: 350, height: 48, toJSON: () => ({}) };
+          r.scrollIntoView = () => {
+            top = 380;
+            if (offscreen) {
+              // Simulate Angular cdk-virtual-scroll-viewport detaching offscreen node on scroll
+              list.replaceChildren(decoyRow, mountRow(false, false));
+            }
+          };
+          let sawMouseDownWithCoords = false;
+          r.addEventListener("mousedown", (event) => {
+            if (event.clientX === 175 && event.clientY === 744) {
+              sawMouseDownWithCoords = true;
+            }
+          });
+          r.addEventListener("click", () => {
+            expect(sawMouseDownWithCoords).toBe(true);
+            freshClicks++;
+            if (!onClickAccept && freshClicks === 1) {
+              // Simulate first click ignored by Angular right after scroll, requiring clean re-click when decoy remained active
+              list.replaceChildren(decoyRow, mountRow(false, true));
+              return;
+            }
+            decoyRow.classList.remove("asset-item-active");
+            r.classList.add("asset-item-active");
+            section.querySelector<HTMLImageElement>("img.detail-preview-image")!.src = `https://flow.google.com/asb/${targetToken}=s800`;
+          });
+          return r;
+        };
+        list.replaceChildren(decoyRow, mountRow(true, false));
+      });
+
+      const pending = flowVideoAttachmentActionInPage(id, galleryUrl);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(pending).resolves.toEqual({ ok: true, already: false });
+      expect(addClicks).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

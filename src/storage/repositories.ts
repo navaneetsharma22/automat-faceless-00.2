@@ -566,6 +566,15 @@ export function createDexieRepositoryDatabase(
           return database.transaction("rw", database.flowVideoQueues, operation);
         case "flowVideoQueues+flowVideoAttachmentOperations":
           return database.transaction("rw", database.flowVideoQueues, database.flowVideoAttachmentOperations, operation);
+        case "preparedVideoBatches+pinnedReferenceMedia+flowVideoQueues+flowVideoAttachmentOperations":
+          return database.transaction(
+            "rw",
+            database.preparedVideoBatches,
+            database.pinnedReferenceMedia,
+            database.flowVideoQueues,
+            database.flowVideoAttachmentOperations,
+            operation,
+          );
         case "vidsVideoAttachmentOperations":
           return database.transaction("rw", database.vidsVideoAttachmentOperations, operation);
         case "vidsVideoGenerationOperations":
@@ -3537,6 +3546,109 @@ export class ExtensionRepositories {
       if (!saved || !FlowVideoQueueRecordSchema.safeParse(saved).success) throw new Error("flow_video_queue_persistence_failed");
       return saved;
     });
+  }
+
+  async updateFlowVideoReferenceAndResumeQueue(input: {
+    expectedRevision: number;
+    expectedOperations: Array<{ id: string; operation?: FlowVideoAttachmentOperation }>;
+    expectedBatchId: string;
+    expectedItemId: string;
+    expectedReferenceId: string;
+    expectedAssignmentVersion: number;
+    expectedSavedSha256: string;
+    nextPinned: ReferenceAssignmentRecord;
+    nextPreparedBatch: PreparedVideoBatchRecord;
+    nextQueue: FlowVideoQueueRecord;
+  }): Promise<{ queue: FlowVideoQueueRecord; preparedBatch: PreparedVideoBatchRecord } | undefined> {
+    if (
+      !ReferenceAssignmentRecordSchema.safeParse(input.nextPinned).success ||
+      !PreparedVideoBatchRecordSchema.safeParse(input.nextPreparedBatch).success ||
+      !FlowVideoQueueRecordSchema.safeParse(input.nextQueue).success
+    )
+      throw new Error("flow_video_queue_invalid");
+    const nextPinnedSha256 = await sha256Bytes(await input.nextPinned.bytes.arrayBuffer());
+    if (
+      nextPinnedSha256 !== input.nextPinned.sha256 ||
+      input.nextPinned.referenceId !== input.expectedReferenceId ||
+      input.nextPinned.assignmentVersion !== input.expectedAssignmentVersion + 1 ||
+      input.nextPreparedBatch.id !== input.expectedBatchId ||
+      input.nextQueue.preparedBatchId !== input.expectedBatchId
+    )
+      throw new Error("flow_video_reference_update_invalid");
+    const nextItem = input.nextPreparedBatch.items.find((entry) => entry.itemId === input.expectedItemId);
+    if (
+      !nextItem ||
+      nextItem.reference.referenceId !== input.expectedReferenceId ||
+      nextItem.reference.assignmentVersion !== input.expectedAssignmentVersion + 1 ||
+      nextItem.reference.sha256 !== nextPinnedSha256 ||
+      nextItem.reference.byteSize !== input.nextPinned.byteSize ||
+      nextItem.reference.mimeType !== input.nextPinned.mimeType ||
+      nextItem.reference.width !== input.nextPinned.width ||
+      nextItem.reference.height !== input.nextPinned.height
+    )
+      throw new Error("flow_video_reference_update_invalid");
+
+    return this.tables.transaction(
+      ["preparedVideoBatches+pinnedReferenceMedia+flowVideoQueues+flowVideoAttachmentOperations"],
+      async () => {
+        const currentQueue = await this.tables.flowVideoQueues.get(input.nextQueue.queueId);
+        if (!currentQueue || currentQueue.revision !== input.expectedRevision) return undefined;
+        for (const snapshot of input.expectedOperations) {
+          const operation = await this.tables.flowVideoAttachmentOperations.get(snapshot.id);
+          if (JSON.stringify(operation) !== JSON.stringify(snapshot.operation)) return undefined;
+        }
+        const targetOperation = await this.tables.flowVideoAttachmentOperations.get(
+          `${input.expectedBatchId}:${input.expectedItemId}`,
+        );
+        if (targetOperation !== undefined) return undefined;
+        const currentBatch = await this.tables.preparedVideoBatches.get(input.expectedBatchId);
+        if (!currentBatch || !PreparedVideoBatchRecordSchema.safeParse(currentBatch).success) return undefined;
+        if (currentBatch.items.filter((entry) => entry.reference.referenceId === input.expectedReferenceId).length !== 1)
+          return undefined;
+        const currentItem = currentBatch.items.find((entry) => entry.itemId === input.expectedItemId);
+        if (
+          !currentItem ||
+          currentItem.reference.referenceId !== input.expectedReferenceId ||
+          currentItem.reference.assignmentVersion !== input.expectedAssignmentVersion ||
+          currentItem.reference.sha256 !== input.expectedSavedSha256 ||
+          currentBatch.items.length !== input.nextPreparedBatch.items.length ||
+          currentBatch.items.some((entry, idx) => {
+            const candidate = input.nextPreparedBatch.items[idx];
+            if (!candidate) return true;
+            if (entry.itemId === input.expectedItemId) {
+              return candidate.itemId !== entry.itemId ||
+                candidate.order !== entry.order ||
+                candidate.canonicalShotId !== entry.canonicalShotId ||
+                candidate.contentHash !== entry.contentHash;
+            }
+            return JSON.stringify(entry) !== JSON.stringify(candidate);
+          })
+        )
+          return undefined;
+        const currentPinned = await this.tables.pinnedReferenceMedia.get(input.expectedReferenceId);
+        if (
+          !currentPinned ||
+          currentPinned.assignmentVersion !== input.expectedAssignmentVersion ||
+          currentPinned.sha256 !== input.expectedSavedSha256
+        )
+          return undefined;
+        if (input.nextQueue.revision !== currentQueue.revision + 1)
+          throw new Error("flow_video_queue_revision_invalid");
+        await this.tables.pinnedReferenceMedia.put(input.nextPinned);
+        await this.tables.preparedVideoBatches.put(input.nextPreparedBatch);
+        await this.tables.flowVideoQueues.put(input.nextQueue);
+        const savedQueue = await this.tables.flowVideoQueues.get(input.nextQueue.queueId);
+        const savedBatch = await this.tables.preparedVideoBatches.get(input.expectedBatchId);
+        if (
+          !savedQueue ||
+          !FlowVideoQueueRecordSchema.safeParse(savedQueue).success ||
+          !savedBatch ||
+          !PreparedVideoBatchRecordSchema.safeParse(savedBatch).success
+        )
+          throw new Error("flow_video_queue_persistence_failed");
+        return { queue: savedQueue, preparedBatch: savedBatch };
+      },
+    );
   }
 
   async listFlowVideoQueues(): Promise<FlowVideoQueueRecord[]> {

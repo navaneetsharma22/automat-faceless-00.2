@@ -217,6 +217,7 @@ export function isFlowVideoPostAddRecoveryReason(
 export const VIDEO_QUEUE_STATES = [
   "ready",
   "waiting",
+  "waiting_for_tab",
   "sent",
   "paused",
   "blocked",

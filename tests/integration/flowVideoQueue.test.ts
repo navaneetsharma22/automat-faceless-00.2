@@ -1204,4 +1204,146 @@ describe("P09.3 Flow video timed submission", () => {
       });
     }
   });
+
+  describe("Flow video queue waiting_for_tab visibility recovery", () => {
+    it("enters waiting_for_tab on hidden pre-click attach failure and resumes automatically on target visibility without replaying Sent item 1", async () => {
+      const f = await setup({ attachStatus: "waiting_for_tab" });
+      let attachCalls = 0;
+      f.attach.mockImplementation(async (id: string, itemId: string) => {
+        attachCalls += 1;
+        if (attachCalls === 2) {
+          return { status: "waiting_for_tab", reason: "flow_waiting_for_tab" };
+        }
+        const item = f.batch.items.find((candidate) => candidate.itemId === itemId)!;
+        await f.repositories.putFlowVideoAttachmentOperation({
+          id: `${id}:${itemId}`,
+          preparedBatchId: id,
+          itemId,
+          referenceId: item.reference.referenceId,
+          status: "attached",
+          updatedAt: f.now(),
+          verifiedAttachment: { documentId: "doc", mediaId: `media-${itemId}`, verifiedAt: f.now() },
+        });
+        return { status: "attached" };
+      });
+
+      const afterFirst = await f.handler.start(batchId);
+      expect(afterFirst.state).toBe("waiting");
+      expect(afterFirst.items[0]?.state).toBe("sent");
+
+      f.advance(VIDEO_QUEUE_DISPATCH_GAP_MS);
+      const hiddenWaiting = await f.handler.onAlarm(`${FLOW_VIDEO_QUEUE_ALARM_PREFIX}flow-video:${batchId}`);
+      expect(hiddenWaiting?.state).toBe("waiting_for_tab");
+      expect(hiddenWaiting?.pauseReason).toBe("flow_waiting_for_tab");
+      expect(hiddenWaiting?.nextActionAt).toBeNull();
+      expect(hiddenWaiting?.items[0]?.state).toBe("sent");
+      expect(hiddenWaiting?.items[1]?.state).toBe("pending");
+      expect(f.clear).toHaveBeenCalledWith(`${FLOW_VIDEO_QUEUE_ALARM_PREFIX}flow-video:${batchId}`);
+
+      await f.handler.onTargetVisible(999);
+      expect((await f.getQueue())?.state).toBe("waiting_for_tab");
+      expect(f.generate).toHaveBeenCalledTimes(1);
+
+      await f.handler.reconcileStartup();
+      expect((await f.getQueue())?.state).toBe("waiting_for_tab");
+
+      await f.handler.onTargetVisible(f.batch.target.tabId);
+      const completed = await f.getQueue();
+      expect(completed?.state).toBe("sent");
+      expect(completed?.items[0]?.state).toBe("sent");
+      expect(completed?.items[1]?.state).toBe("sent");
+      expect(f.generate).toHaveBeenCalledTimes(2);
+    });
+
+    it("respects remaining dispatch cooldown and readiness deadlines when onTargetVisible fires", async () => {
+      const f = await setup();
+      await f.repositories.putFlowVideoAttachmentOperation({
+        id: `${batchId}:item-1`,
+        preparedBatchId: batchId,
+        itemId: "item-1",
+        referenceId: ref1,
+        status: "attached",
+        updatedAt: f.now(),
+        verifiedAttachment: { documentId: "doc", mediaId: "media-item-1", verifiedAt: f.now() },
+        videoGeneration: {
+          attemptId: "attempt-1",
+          preparedBatchId: batchId,
+          itemId: "item-1",
+          canonicalShotId: "1",
+          promptHash: f.batch.items[0]!.contentHash,
+          referenceId: ref1,
+          tabId: 7,
+          projectId: "p",
+          canonicalTarget: "https://flow.google.com/project/p",
+          documentId: "doc",
+          state: "dispatched",
+          createdAt: f.now(),
+          updatedAt: f.now(),
+        },
+      });
+      await f.repositories.createFlowVideoQueue({
+        queueId: `flow-video:${batchId}`,
+        preparedBatchId: batchId,
+        state: "waiting_for_tab",
+        pauseReason: "flow_waiting_for_tab",
+        items: [
+          {
+            itemId: "item-1",
+            order: 0,
+            shotId: "1",
+            referenceId: ref1,
+            promptHash: f.batch.items[0]!.contentHash,
+            state: "sent",
+            attemptId: "attempt-1",
+            dispatchReceipt: { attemptId: "attempt-1", storedAt: f.now() },
+          },
+          {
+            itemId: "item-2",
+            order: 1,
+            shotId: "2",
+            referenceId: ref2,
+            promptHash: f.batch.items[1]!.contentHash,
+            state: "pending",
+            reason: "flow_waiting_for_tab",
+          },
+        ],
+        lastDispatchAt: f.now(),
+        nextActionAt: null,
+        revision: 0,
+        createdAt: f.now(),
+        updatedAt: f.now(),
+      });
+
+      f.advance(2_000);
+      await f.handler.onTargetVisible(f.batch.target.tabId);
+      const stillCooling = await f.getQueue();
+      expect(stillCooling?.state).toBe("waiting");
+      expect(stillCooling?.nextActionAt).toBe(100_000 + VIDEO_QUEUE_DISPATCH_GAP_MS);
+      expect(f.attach).not.toHaveBeenCalled();
+
+      f.advance(VIDEO_QUEUE_DISPATCH_GAP_MS);
+      const paused = await f.handler.pause(batchId, stillCooling!.revision);
+      expect(paused.state).toBe("paused");
+      const afterPauseAlarm = await f.handler.onAlarm(`${FLOW_VIDEO_QUEUE_ALARM_PREFIX}flow-video:${batchId}`);
+      expect(afterPauseAlarm?.state).toBe("paused");
+      expect(f.attach).not.toHaveBeenCalled();
+    });
+
+    it("tracks generate_disabled readiness deadline through waiting_for_tab across generateOnce visibility waits", async () => {
+      const f = await setup();
+      f.generate.mockResolvedValueOnce({ status: "waiting_for_tab", reason: "flow_waiting_for_tab", readinessDisabled: true });
+
+      const waitingForTab = await f.handler.start(batchId);
+      expect(waitingForTab.state).toBe("waiting_for_tab");
+      expect(waitingForTab.items[0]?.state).toBe("waiting_for_generate");
+      expect(waitingForTab.items[0]?.readinessDeadlineAt).toBe(100_000 + VIDEO_QUEUE_READINESS_TIMEOUT_MS);
+
+      f.advance(VIDEO_QUEUE_READINESS_TIMEOUT_MS + 1);
+      await f.handler.onTargetVisible(f.batch.target.tabId);
+      const timedOut = await f.getQueue();
+      expect(timedOut?.state).toBe("paused");
+      expect(timedOut?.pauseReason).toBe("flow_generate_readiness_timeout");
+      expect(f.generate).toHaveBeenCalledTimes(1);
+    });
+  });
 });

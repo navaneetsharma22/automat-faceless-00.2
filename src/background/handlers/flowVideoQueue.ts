@@ -56,11 +56,33 @@ export function createFlowVideoQueueHandler(input: {
     existingChipDiagnostic?: FlowVideoExistingChipDiagnostic;
     pickerDiagnostic?: FlowVideoPickerDiagnostic;
   }>;
-  generateOnce: (preparedBatchId: string, itemId: string) => Promise<{ status: string; reason?: string; attemptId?: string }>;
+  generateOnce: (preparedBatchId: string, itemId: string) => Promise<{ status: string; reason?: string; readinessDisabled?: boolean; attemptId?: string }>;
   revalidate?: (preparedBatchId: string) => Promise<string | undefined>;
   inspectReferenceBytes?: (preparedBatchId: string, itemId: string) => Promise<{
     status: string; reason?: string; matches?: boolean;
     diagnostic?: ReferenceByteComparisonDiagnostic;
+  }>;
+  captureUpdatedSameIdentityReferenceBytes?: (input: {
+    preparedBatchId: string;
+    itemId: string;
+    expectedSavedSha256: string;
+    expectedCandidateSha256: string;
+  }) => Promise<{
+    status: "captured" | "blocked";
+    reason?: string;
+    bytes?: Uint8Array;
+    sha256?: string;
+    mimeType?: "image/jpeg" | "image/png" | "image/webp" | "image/avif" | "image/gif";
+    byteSize?: number;
+    width?: number;
+    height?: number;
+    documentId?: string;
+    observedSourceSha256?: string;
+    acquisitionProvenance?: "verified_flow_document_same_origin_fetch" | "verified_flow_document_extension_fetch";
+    pinned?: Awaited<ReturnType<ExtensionRepositories["getReferenceById"]>>;
+    batch?: PreparedVideoBatchRecord;
+    item?: PreparedVideoBatchRecord["items"][number];
+    queue?: FlowVideoQueueRecord;
   }>;
   now?: () => number;
 }) {
@@ -116,7 +138,44 @@ export function createFlowVideoQueueHandler(input: {
   }
 
   const schedule = (queue: FlowVideoQueueRecord) => alarms.schedule(queue.queueId,
-    ["paused", "blocked", "stopped", "sent"].includes(queue.state) ? null : queue.nextActionAt);
+    ["waiting_for_tab", "paused", "blocked", "stopped", "sent"].includes(queue.state) ? null : queue.nextActionAt);
+
+  async function enterWaitingForTab(
+    queue: FlowVideoQueueRecord,
+    item: FlowVideoQueueItem,
+    reason = "flow_waiting_for_tab",
+    preserveReadiness?: { startedAt: number; deadlineAt: number },
+  ) {
+    const latest = (await input.repositories.getFlowVideoQueue(queue.queueId)) ?? queue;
+    if (latest.state === "paused" || latest.state === "stopped") {
+      await schedule(latest);
+      return latest;
+    }
+    const saved = await save(latest, {
+      state: "waiting_for_tab",
+      pauseReason: reason,
+      nextActionAt: null,
+      items: latest.items.map((entry) =>
+        entry.itemId === item.itemId
+          ? preserveReadiness
+            ? {
+                ...entry,
+                state: "waiting_for_generate" as const,
+                readinessStartedAt: preserveReadiness.startedAt,
+                readinessDeadlineAt: preserveReadiness.deadlineAt,
+                reason,
+              }
+            : {
+                ...entry,
+                state: "pending" as const,
+                reason,
+              }
+          : entry,
+      ),
+    });
+    await schedule(saved);
+    return saved;
+  }
 
   async function fail(
     queue: FlowVideoQueueRecord,
@@ -682,7 +741,7 @@ export function createFlowVideoQueueHandler(input: {
   async function process(queueId: string): Promise<FlowVideoQueueRecord> {
     let queue = await input.repositories.getFlowVideoQueue(queueId);
     if (!queue) throw new Error("flow_video_queue_not_found");
-    if (["paused", "blocked", "stopped", "sent"].includes(queue.state)) return queue;
+    if (["waiting_for_tab", "paused", "blocked", "stopped", "sent"].includes(queue.state)) return queue;
     if (input.revalidate) {
       const invalid = await input.revalidate(queue.preparedBatchId).catch(() => "target_revalidation_failed");
       if (invalid) { queue = await save(queue, { state: "paused", pauseReason: invalid, nextActionAt: null }); await schedule(queue); return queue; }
@@ -710,6 +769,9 @@ export function createFlowVideoQueueHandler(input: {
     if (item.state === "pending") {
       queue = await save(queue, { state: "waiting", nextActionAt: null, items: queue.items.map((entry) => entry.itemId === item.itemId ? { ...entry, state: "attaching" as const, reason: undefined } : entry) });
       const attachment = await input.attachReference(queue.preparedBatchId, item.itemId).catch((): Awaited<ReturnType<typeof input.attachReference>> => ({ status: "uncertain", reason: "attachment_response_lost" }));
+      if (attachment.status === "waiting_for_tab") {
+        return enterWaitingForTab(queue, item, attachment.reason);
+      }
       if (attachment.status !== "attached" && attachment.status !== "already_attached")
         return fail(
           queue,
@@ -742,6 +804,14 @@ export function createFlowVideoQueueHandler(input: {
         return fail(queue, item, "dispatched_generation_binding_mismatch", true);
       return persistReceipt(queue, item, generation.attemptId, generation.updatedAt);
     }
+    if (generated.status === "waiting_for_tab" && !generation) {
+      if ("readinessDisabled" in generated && generated.readinessDisabled) {
+        const startedAt = item.readinessStartedAt ?? now();
+        const deadlineAt = item.readinessDeadlineAt ?? nextVideoReadinessDeadline(startedAt);
+        return enterWaitingForTab(queue, item, generated.reason, { startedAt, deadlineAt });
+      }
+      return enterWaitingForTab(queue, item, generated.reason);
+    }
     if (generated.reason === "generate_disabled" && !generation) {
       const current = await input.repositories.getFlowVideoQueue(queueId) ?? queue;
       if (current.state === "paused" || current.state === "stopped") return current;
@@ -757,6 +827,132 @@ export function createFlowVideoQueueHandler(input: {
     return fail(queue, item, generated.reason ?? "generation_not_confirmed", generated.status === "uncertain" || generation?.state === "dispatch_intent");
   }
 
+  async function prepareCandidateBytesRecovery(
+    preparedBatchId: string,
+    expectedRevision: number,
+    confirmSameAccount?: boolean,
+  ) {
+    const queueId = queueIdFor(preparedBatchId);
+    const queue = await input.repositories.getFlowVideoQueue(queueId);
+    if (!queue || queue.revision !== expectedRevision || !["paused", "blocked"].includes(queue.state))
+      throw new Error("flow_video_queue_recheck_invalid");
+    const failedItems = queue.items.filter((entry) => entry.state === "failed" || entry.state === "uncertain");
+    if (failedItems.length !== 1 || failedItems[0]?.state !== "failed" || failedItems[0]?.reason !== "candidate_bytes_mismatch")
+      throw new Error("flow_video_queue_failure_not_recheckable");
+    if (!input.revalidate)
+      throw new Error("flow_video_queue_recheck_unavailable");
+
+    const batchResult = PreparedVideoBatchRecordSchema.safeParse(await input.repositories.getPreparedVideoBatchById(preparedBatchId));
+    if (!batchResult.success || batchResult.data.id !== preparedBatchId || batchResult.data.destination !== "Flow")
+      throw new Error("prepared_flow_batch_invalid");
+    const batch = batchResult.data;
+    const failedItem = failedItems[0];
+    const preparedItem = batch.items.find((entry) => entry.itemId === failedItem.itemId);
+    if (!preparedItem || preparedItem.reference.referenceId !== failedItem.referenceId || preparedItem.contentHash !== failedItem.promptHash)
+      throw new Error("flow_video_queue_pairing_changed");
+
+    const readOperations = async () => Promise.all(queue.items.map(async (entry) => ({
+      itemId: entry.itemId,
+      operation: await input.repositories.getFlowVideoAttachmentOperation(`${preparedBatchId}:${entry.itemId}`),
+    })));
+    const operationsBefore = await readOperations();
+    for (const { itemId, operation } of operationsBefore) {
+      const entry = queue.items.find((candidate) => candidate.itemId === itemId)!;
+      if (entry.state === "sent") {
+        const sentPreparedItem = batch.items.find((candidate) => candidate.itemId === itemId);
+        const generation = operation?.videoGeneration;
+        if (!sentPreparedItem || generation?.state !== "dispatched" || !generationMatches(batch, sentPreparedItem, generation, queue.executionDocumentRebind) || entry.dispatchReceipt?.attemptId !== generation.attemptId)
+          throw new Error("sent_item_operation_changed");
+        continue;
+      }
+      if (itemId === failedItem.itemId) {
+        // candidate_bytes_mismatch is recorded before attachment action_intent.
+        if (operation !== undefined) throw new Error("failed_item_has_existing_operation");
+        continue;
+      }
+      if (["failed", "uncertain", "attaching", "dispatching"].includes(entry.state) ||
+        operation?.status === "action_intent" || operation?.status === "uncertain" ||
+        (operation?.videoGeneration && operation.videoGeneration.state !== "dispatched"))
+        throw new Error("flow_video_queue_has_unresolved_intent");
+    }
+
+    const targetBefore = await input.revalidate(preparedBatchId).catch(() => "target_revalidation_failed");
+    if (targetBefore) throw new Error("target_revalidation_failed");
+    const selected = await input.repositories.getSelectedTarget("Flow");
+    const binding = selected?.verificationBinding;
+    const priorTabId = queue.executionDocumentRebind?.toTabId ?? batch.target.tabId;
+    const priorDocumentId = queue.executionDocumentRebind?.toDocumentId ?? batch.target.documentId;
+    if (selected && binding) {
+      if (selected.provider !== "Flow" || binding.provider !== "Flow") throw new Error("flow_resume_provider_mismatch");
+      if (selected.tabId !== priorTabId || binding.tabId !== selected.tabId) throw new Error("flow_resume_binding_tab_id_mismatch");
+      if (selected.canonicalTarget !== batch.target.canonicalTarget || binding.canonicalTarget !== selected.canonicalTarget) throw new Error("flow_resume_binding_canonical_target_mismatch");
+      if (binding.projectId !== batch.target.projectId) throw new Error("flow_resume_binding_project_id_mismatch");
+      if (binding.extensionBuildId !== BUILD_ID || binding.connectorBuildId !== BUILD_ID) throw new Error("flow_resume_binding_build_mismatch");
+      if (binding.extensionProtocolVersion !== PROTOCOL_VERSION || binding.connectorProtocolVersion !== CONNECTOR_PROTOCOL_VERSION) throw new Error("flow_resume_binding_protocol_mismatch");
+    }
+    const rebind = Boolean(binding && (binding.tabId !== priorTabId || binding.documentId !== priorDocumentId));
+    if (rebind && !confirmSameAccount) {
+      throw new Error("flow_same_account_confirmation_required");
+    }
+    return {
+      queueId,
+      queue,
+      batch,
+      failedItem,
+      preparedItem,
+      readOperations,
+      operationsBefore,
+      rebind,
+      binding,
+    };
+  }
+
+  async function finalizeCandidateBytesRecoveryRevalidation(
+    preparedBatchId: string,
+    expectedRevision: number,
+    recovery: Awaited<ReturnType<typeof prepareCandidateBytesRecovery>>,
+  ) {
+    const latestQueue = await input.repositories.getFlowVideoQueue(recovery.queueId);
+    if (!latestQueue || latestQueue.revision !== expectedRevision || latestQueue.state !== recovery.queue.state)
+      throw new Error("flow_video_queue_changed_during_recheck");
+    const latestFailed = latestQueue.items.find((entry) => entry.itemId === recovery.failedItem.itemId);
+    if (!latestFailed || latestFailed.state !== "failed" || latestFailed.reason !== "candidate_bytes_mismatch" ||
+      latestFailed.referenceId !== recovery.failedItem.referenceId || latestFailed.promptHash !== recovery.failedItem.promptHash)
+      throw new Error("flow_video_queue_failure_changed");
+    const operationsAfter = await recovery.readOperations();
+    if (JSON.stringify(recovery.operationsBefore) !== JSON.stringify(operationsAfter))
+      throw new Error("flow_video_operation_changed_during_recheck");
+    const targetAfter = await input.revalidate!(preparedBatchId).catch(() => "target_revalidation_failed");
+    if (targetAfter) throw new Error("target_revalidation_failed");
+    const at = now();
+    const executionDocumentRebind: FlowVideoExecutionRebind | undefined = recovery.rebind && recovery.binding
+      ? {
+          fromTabId: recovery.queue.executionDocumentRebind?.fromTabId ?? recovery.batch.target.tabId,
+          toTabId: recovery.binding.tabId,
+          fromDocumentId: recovery.queue.executionDocumentRebind?.fromDocumentId ?? recovery.batch.target.documentId ?? "unknown-document",
+          toDocumentId: recovery.binding.documentId,
+          projectId: recovery.binding.projectId,
+          canonicalTarget: recovery.binding.canonicalTarget,
+          verifiedAt: recovery.binding.verifiedAt,
+          sameAccountConfirmedAt: at,
+        }
+      : recovery.queue.executionDocumentRebind;
+    const updatedItems = latestQueue.items.map((entry) => entry.itemId === recovery.failedItem.itemId
+      ? { ...entry, state: "pending" as const, priorReason: entry.priorReason ?? entry.reason, reason: undefined }
+      : entry);
+    const nextRecord: FlowVideoQueueRecord = {
+      ...latestQueue,
+      items: updatedItems,
+      state: "waiting",
+      pauseReason: undefined,
+      ...(executionDocumentRebind ? { executionDocumentRebind } : {}),
+      nextActionAt: nextVideoDispatchAt(latestQueue.lastDispatchAt, at),
+      revision: latestQueue.revision + 1,
+      updatedAt: at,
+    };
+    return { latestQueue, nextRecord, at };
+  }
+
   async function run(queueId: string) { return alarms.serialize(queueId, () => process(queueId)); }
   return {
     get: async (preparedBatchId: string) => (await input.repositories.getFlowVideoQueue(queueIdFor(preparedBatchId))) ?? null,
@@ -770,7 +966,7 @@ export function createFlowVideoQueueHandler(input: {
     stop: async (preparedBatchId: string, expectedRevision: number) => command(preparedBatchId, expectedRevision, "stopped", "user_stopped"),
     resume: async (preparedBatchId: string, expectedRevision: number, confirmSameAccount?: boolean) => {
       const queue = await input.repositories.getFlowVideoQueue(queueIdFor(preparedBatchId));
-      if (!queue || queue.revision !== expectedRevision || queue.state !== "paused") throw new Error("flow_video_queue_resume_invalid");
+      if (!queue || queue.revision !== expectedRevision || !["paused", "waiting_for_tab"].includes(queue.state)) throw new Error("flow_video_queue_resume_invalid");
       const unresolved = queue.items.filter((entry) => entry.state === "uncertain" || entry.state === "failed");
       if (unresolved.length > 0) {
         const recovered = await recoverPreIntentResolutionFailure(queue, expectedRevision);
@@ -838,121 +1034,131 @@ export function createFlowVideoQueueHandler(input: {
       return run(recovered.queueId);
     },
     recheckAndResume: async (preparedBatchId: string, expectedRevision: number, confirmSameAccount?: boolean) => {
-      const queueId = queueIdFor(preparedBatchId);
-      const queue = await input.repositories.getFlowVideoQueue(queueId);
-      if (!queue || queue.revision !== expectedRevision || !["paused", "blocked"].includes(queue.state))
-        throw new Error("flow_video_queue_recheck_invalid");
-      const failedItems = queue.items.filter((entry) => entry.state === "failed" || entry.state === "uncertain");
-      if (failedItems.length !== 1 || failedItems[0]?.state !== "failed" || failedItems[0]?.reason !== "candidate_bytes_mismatch")
-        throw new Error("flow_video_queue_failure_not_recheckable");
-      if (!input.inspectReferenceBytes || !input.revalidate)
+      if (!input.inspectReferenceBytes)
         throw new Error("flow_video_queue_recheck_unavailable");
-
-      const batchResult = PreparedVideoBatchRecordSchema.safeParse(await input.repositories.getPreparedVideoBatchById(preparedBatchId));
-      if (!batchResult.success || batchResult.data.id !== preparedBatchId || batchResult.data.destination !== "Flow")
-        throw new Error("prepared_flow_batch_invalid");
-      const batch = batchResult.data;
-      const failedItem = failedItems[0];
-      const preparedItem = batch.items.find((entry) => entry.itemId === failedItem.itemId);
-      if (!preparedItem || preparedItem.reference.referenceId !== failedItem.referenceId || preparedItem.contentHash !== failedItem.promptHash)
-        throw new Error("flow_video_queue_pairing_changed");
-
-      const readOperations = async () => Promise.all(queue.items.map(async (entry) => ({
-        itemId: entry.itemId,
-        operation: await input.repositories.getFlowVideoAttachmentOperation(`${preparedBatchId}:${entry.itemId}`),
-      })));
-      const operationsBefore = await readOperations();
-      for (const { itemId, operation } of operationsBefore) {
-        const entry = queue.items.find((candidate) => candidate.itemId === itemId)!;
-        if (entry.state === "sent") {
-          const sentPreparedItem = batch.items.find((candidate) => candidate.itemId === itemId);
-          const generation = operation?.videoGeneration;
-          if (!sentPreparedItem || generation?.state !== "dispatched" || !generationMatches(batch, sentPreparedItem, generation, queue.executionDocumentRebind) || entry.dispatchReceipt?.attemptId !== generation.attemptId)
-            throw new Error("sent_item_operation_changed");
-          continue;
-        }
-        if (itemId === failedItem.itemId) {
-          // candidate_bytes_mismatch is recorded before attachment action_intent.
-          if (operation !== undefined) throw new Error("failed_item_has_existing_operation");
-          continue;
-        }
-        if (["failed", "uncertain", "attaching", "dispatching"].includes(entry.state) ||
-          operation?.status === "action_intent" || operation?.status === "uncertain" ||
-          (operation?.videoGeneration && operation.videoGeneration.state !== "dispatched"))
-          throw new Error("flow_video_queue_has_unresolved_intent");
-      }
-
-      const targetBefore = await input.revalidate(preparedBatchId).catch(() => "target_revalidation_failed");
-      if (targetBefore) throw new Error("target_revalidation_failed");
-      const selected = await input.repositories.getSelectedTarget("Flow");
-      const binding = selected?.verificationBinding;
-      const priorTabId = queue.executionDocumentRebind?.toTabId ?? batch.target.tabId;
-      const priorDocumentId = queue.executionDocumentRebind?.toDocumentId ?? batch.target.documentId;
-      if (selected && binding) {
-        if (selected.provider !== "Flow" || binding.provider !== "Flow") throw new Error("flow_resume_provider_mismatch");
-        if (selected.tabId !== priorTabId || binding.tabId !== selected.tabId) throw new Error("flow_resume_binding_tab_id_mismatch");
-        if (selected.canonicalTarget !== batch.target.canonicalTarget || binding.canonicalTarget !== selected.canonicalTarget) throw new Error("flow_resume_binding_canonical_target_mismatch");
-        if (binding.projectId !== batch.target.projectId) throw new Error("flow_resume_binding_project_id_mismatch");
-        if (binding.extensionBuildId !== BUILD_ID || binding.connectorBuildId !== BUILD_ID) throw new Error("flow_resume_binding_build_mismatch");
-        if (binding.extensionProtocolVersion !== PROTOCOL_VERSION || binding.connectorProtocolVersion !== CONNECTOR_PROTOCOL_VERSION) throw new Error("flow_resume_binding_protocol_mismatch");
-      }
-      const rebind = Boolean(binding && (binding.tabId !== priorTabId || binding.documentId !== priorDocumentId));
-      if (rebind && !confirmSameAccount) {
-        throw new Error("flow_same_account_confirmation_required");
-      }
-      const inspection = await input.inspectReferenceBytes(preparedBatchId, failedItem.itemId);
+      const recovery = await prepareCandidateBytesRecovery(preparedBatchId, expectedRevision, confirmSameAccount);
+      const inspection = await input.inspectReferenceBytes(preparedBatchId, recovery.failedItem.itemId);
       if (inspection.status !== "inspected" || inspection.matches !== true ||
-        inspection.diagnostic?.preparedSha256 !== preparedItem.reference.sha256 ||
-        inspection.diagnostic.candidateBytesSha256 !== preparedItem.reference.sha256)
+        inspection.diagnostic?.preparedSha256 !== recovery.preparedItem.reference.sha256 ||
+        inspection.diagnostic.candidateBytesSha256 !== recovery.preparedItem.reference.sha256)
         throw new Error(inspection.reason ?? "reference_recheck_did_not_match");
-
-      const latestQueue = await input.repositories.getFlowVideoQueue(queueId);
-      if (!latestQueue || latestQueue.revision !== expectedRevision || latestQueue.state !== queue.state)
-        throw new Error("flow_video_queue_changed_during_recheck");
-      const latestFailed = latestQueue.items.find((entry) => entry.itemId === failedItem.itemId);
-      if (!latestFailed || latestFailed.state !== "failed" || latestFailed.reason !== "candidate_bytes_mismatch" ||
-        latestFailed.referenceId !== failedItem.referenceId || latestFailed.promptHash !== failedItem.promptHash)
-        throw new Error("flow_video_queue_failure_changed");
-      const operationsAfter = await readOperations();
-      if (JSON.stringify(operationsBefore) !== JSON.stringify(operationsAfter))
-        throw new Error("flow_video_operation_changed_during_recheck");
-      const targetAfter = await input.revalidate(preparedBatchId).catch(() => "target_revalidation_failed");
-      if (targetAfter) throw new Error("target_revalidation_failed");
-
-      const executionDocumentRebind: FlowVideoExecutionRebind | undefined = rebind && binding
-        ? {
-            fromTabId: queue.executionDocumentRebind?.fromTabId ?? batch.target.tabId,
-            toTabId: binding.tabId,
-            fromDocumentId: queue.executionDocumentRebind?.fromDocumentId ?? batch.target.documentId ?? "unknown-document",
-            toDocumentId: binding.documentId,
-            projectId: binding.projectId,
-            canonicalTarget: binding.canonicalTarget,
-            verifiedAt: binding.verifiedAt,
-            sameAccountConfirmedAt: now(),
-          }
-        : queue.executionDocumentRebind;
-
-      const updatedItems = latestQueue.items.map((entry) => entry.itemId === failedItem.itemId
-        ? { ...entry, state: "pending" as const, priorReason: entry.priorReason ?? entry.reason, reason: undefined }
-        : entry);
-      const nextRecord: FlowVideoQueueRecord = {
-        ...latestQueue,
-        items: updatedItems,
-        state: "waiting",
-        pauseReason: undefined,
-        ...(executionDocumentRebind ? { executionDocumentRebind } : {}),
-        nextActionAt: nextVideoDispatchAt(latestQueue.lastDispatchAt, now()),
-        revision: latestQueue.revision + 1,
-        updatedAt: now(),
-      };
+      const { latestQueue, nextRecord } = await finalizeCandidateBytesRecoveryRevalidation(
+        preparedBatchId,
+        expectedRevision,
+        recovery,
+      );
       const next = await input.repositories.updateFlowVideoQueueIfOperationsUnchanged({
         expectedRevision: latestQueue.revision,
-        expectedOperations: operationsBefore.map(({ itemId, operation }) => ({ id: `${preparedBatchId}:${itemId}`, operation })),
+        expectedOperations: recovery.operationsBefore.map(({ itemId, operation }) => ({ id: `${preparedBatchId}:${itemId}`, operation })),
         next: nextRecord,
       });
       if (!next) throw new Error("flow_video_queue_or_operation_changed");
       await schedule(next);
       return run(next.queueId);
+    },
+    confirmUpdatedReferenceAndResume: async (confirmInput: {
+      preparedBatchId: string;
+      expectedRevision: number;
+      expectedReferenceId: string;
+      expectedSavedSha256: string;
+      expectedCandidateSha256: string;
+      confirmSameAccount?: boolean;
+    }) => {
+      if (!input.captureUpdatedSameIdentityReferenceBytes)
+        throw new Error("flow_video_queue_recheck_unavailable");
+      const recovery = await prepareCandidateBytesRecovery(
+        confirmInput.preparedBatchId,
+        confirmInput.expectedRevision,
+        confirmInput.confirmSameAccount,
+      );
+      if (
+        recovery.preparedItem.reference.referenceId !== confirmInput.expectedReferenceId ||
+        recovery.preparedItem.reference.sha256 !== confirmInput.expectedSavedSha256
+      ) {
+        throw new Error("prepared_reference_binding_mismatch");
+      }
+      const captured = await input.captureUpdatedSameIdentityReferenceBytes({
+        preparedBatchId: confirmInput.preparedBatchId,
+        itemId: recovery.failedItem.itemId,
+        expectedSavedSha256: confirmInput.expectedSavedSha256,
+        expectedCandidateSha256: confirmInput.expectedCandidateSha256,
+      });
+      if (
+        captured.status !== "captured" ||
+        !captured.bytes ||
+        !captured.sha256 ||
+        !captured.mimeType ||
+        !captured.byteSize ||
+        !captured.width ||
+        !captured.height ||
+        !captured.documentId ||
+        !captured.acquisitionProvenance ||
+        !captured.pinned
+      ) {
+        throw new Error(captured.reason ?? "reference_update_capture_failed");
+      }
+      const { latestQueue, nextRecord, at } = await finalizeCandidateBytesRecoveryRevalidation(
+        confirmInput.preparedBatchId,
+        confirmInput.expectedRevision,
+        recovery,
+      );
+      const oldPinned = captured.pinned;
+      const newAssignmentVersion = oldPinned.assignmentVersion + 1;
+      const nextPinned = {
+        ...oldPinned,
+        captureOperationId: crypto.randomUUID(),
+        selectionVersion: crypto.randomUUID(),
+        assignmentVersion: newAssignmentVersion,
+        documentId: captured.documentId,
+        bytes: new Blob([captured.bytes.slice().buffer as ArrayBuffer], { type: captured.mimeType }),
+        mimeType: captured.mimeType,
+        byteSize: captured.byteSize,
+        sha256: captured.sha256,
+        ...(captured.observedSourceSha256 ? { observedSourceSha256: captured.observedSourceSha256 } : {}),
+        width: captured.width,
+        height: captured.height,
+        capturedAt: at,
+        acquisitionProvenance: captured.acquisitionProvenance,
+      };
+      const nextPreparedBatch: PreparedVideoBatchRecord = {
+        ...recovery.batch,
+        items: recovery.batch.items.map((entry) =>
+          entry.itemId === recovery.failedItem.itemId
+            ? {
+                ...entry,
+                reference: {
+                  referenceId: entry.reference.referenceId,
+                  assignmentVersion: newAssignmentVersion,
+                  sha256: captured.sha256!,
+                  mimeType: captured.mimeType!,
+                  byteSize: captured.byteSize!,
+                  width: captured.width!,
+                  height: captured.height!,
+                  capturedAt: at,
+                },
+              }
+            : entry,
+        ),
+        updatedAt: at,
+      };
+      const updated = await input.repositories.updateFlowVideoReferenceAndResumeQueue({
+        expectedRevision: latestQueue.revision,
+        expectedOperations: recovery.operationsBefore.map(({ itemId, operation }) => ({
+          id: `${confirmInput.preparedBatchId}:${itemId}`,
+          operation,
+        })),
+        expectedBatchId: confirmInput.preparedBatchId,
+        expectedItemId: recovery.failedItem.itemId,
+        expectedReferenceId: confirmInput.expectedReferenceId,
+        expectedAssignmentVersion: oldPinned.assignmentVersion,
+        expectedSavedSha256: confirmInput.expectedSavedSha256,
+        nextPinned,
+        nextPreparedBatch,
+        nextQueue: nextRecord,
+      });
+      if (!updated) throw new Error("flow_video_queue_or_operation_changed");
+      await schedule(updated.queue);
+      return run(updated.queue.queueId);
     },
     reconcilePreAddFailure: async (preparedBatchId: string, expectedRevision: number) => {
       if (preparedBatchId !== HISTORIC_SHOT_TWO_BATCH) throw new Error("flow_video_pre_add_snapshot_mismatch");
@@ -1039,6 +1245,51 @@ export function createFlowVideoQueueHandler(input: {
       await schedule(saved);
       return saved;
     },
+    onTargetVisible: async (tabId: number) => {
+      const listing = await input.repositories.listFlowVideoQueuesForStartup().catch(() => ({ queues: [], invalidCount: 0, invalid: [] }));
+      for (const candidate of listing.queues) {
+        if (candidate.state !== "waiting_for_tab") continue;
+        const batch = PreparedVideoBatchRecordSchema.safeParse(
+          await input.repositories.getPreparedVideoBatchById(candidate.preparedBatchId),
+        );
+        if (!batch.success || batch.data.destination !== "Flow") continue;
+        const expectedTabId = candidate.executionDocumentRebind?.toTabId ?? batch.data.target.tabId;
+        if (expectedTabId !== tabId) continue;
+        await alarms.serialize(candidate.queueId, async () => {
+          const current = await input.repositories.getFlowVideoQueue(candidate.queueId);
+          if (!current || current.state !== "waiting_for_tab") return current;
+          const waitingItem = current.items.find((entry) => entry.state === "waiting_for_generate");
+          if (waitingItem?.readinessDeadlineAt !== undefined && now() >= waitingItem.readinessDeadlineAt) {
+            const timedOut = await save(current, { state: "paused", pauseReason: "flow_generate_readiness_timeout", nextActionAt: null });
+            await schedule(timedOut);
+            return timedOut;
+          }
+          const cooldownAt = nextVideoDispatchAt(current.lastDispatchAt, now());
+          if (now() < cooldownAt) {
+            const cooldownQueue = await save(current, {
+              state: "waiting",
+              pauseReason: undefined,
+              nextActionAt: cooldownAt,
+              items: current.items.map((entry) =>
+                entry.reason === "flow_waiting_for_tab" ? { ...entry, reason: undefined } : entry,
+              ),
+            });
+            await schedule(cooldownQueue);
+            return cooldownQueue;
+          }
+          const resumed = await save(current, {
+            state: "waiting",
+            pauseReason: undefined,
+            nextActionAt: null,
+            items: current.items.map((entry) =>
+              entry.reason === "flow_waiting_for_tab" ? { ...entry, reason: undefined } : entry,
+            ),
+          });
+          await schedule(resumed);
+          return process(resumed.queueId);
+        });
+      }
+    },
     onAlarm: (name: string) => { const queueId = alarms.queueIdFromAlarm(name); return queueId ? run(queueId) : Promise.resolve(undefined); },
     reconcileStartup: async () => {
       let listing: Awaited<ReturnType<ExtensionRepositories["listFlowVideoQueuesForStartup"]>>;
@@ -1102,7 +1353,7 @@ export function createFlowVideoQueueHandler(input: {
 
   async function command(preparedBatchId: string, expectedRevision: number, state: "paused" | "stopped", reason: string) {
     const queue = await input.repositories.getFlowVideoQueue(queueIdFor(preparedBatchId));
-    if (!queue || queue.revision !== expectedRevision || !["ready", "waiting", "paused"].includes(queue.state) && !(state === "stopped" && queue.state === "blocked")) throw new Error("flow_video_queue_command_invalid");
+    if (!queue || queue.revision !== expectedRevision || !["ready", "waiting", "waiting_for_tab", "paused"].includes(queue.state) && !(state === "stopped" && queue.state === "blocked")) throw new Error("flow_video_queue_command_invalid");
     const items = queue.items.map((entry) => {
       if (state === "stopped" && entry.state === "pending") return { ...entry, state: "skipped" as const };
       if (entry.state === "attaching" || entry.state === "dispatching") return { ...entry, state: "uncertain" as const, reason: entry.state === "dispatching" ? "pause_during_generation_delivery" : "pause_during_attachment_delivery" };

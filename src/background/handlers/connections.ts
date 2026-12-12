@@ -167,6 +167,14 @@ export type FoundationDependencies = {
     pause: (preparedBatchId: string, expectedRevision: number) => Promise<unknown>;
     resume: (preparedBatchId: string, expectedRevision: number, confirmSameAccount?: boolean) => Promise<unknown>;
     recheckAndResume: (preparedBatchId: string, expectedRevision: number, confirmSameAccount?: boolean) => Promise<unknown>;
+    confirmUpdatedReferenceAndResume?: (input: {
+      preparedBatchId: string;
+      expectedRevision: number;
+      expectedReferenceId: string;
+      expectedSavedSha256: string;
+      expectedCandidateSha256: string;
+      confirmSameAccount?: boolean;
+    }) => Promise<unknown>;
     retryPreAddPickerFailure: (preparedBatchId: string, expectedRevision: number, confirmSameAccount?: boolean) => Promise<unknown>;
     verifyAttachedReferenceAndContinue: (preparedBatchId: string, expectedRevision: number, confirmSameAccount?: boolean) => Promise<unknown>;
     reconcilePreAddFailure: (preparedBatchId: string, expectedRevision: number) => Promise<unknown>;
@@ -919,19 +927,26 @@ async function dispatch(
     case "flow.videoQueue.resume":
     case "flow.videoQueue.stop":
     case "flow.videoQueue.recheckAndResume":
+    case "flow.videoQueue.confirmUpdatedReferenceAndResume":
     case "flow.videoQueue.retryPreAddPickerFailure":
-    case "flow.videoQueue.verifyAttachedReferenceAndContinue":
+    case "flow.videoQueue.verifyAttachedReferenceAndContinue": {
       if (!dependencies.flowVideoQueue) throw new FoundationOperationError("worker_error", "flow_video_queue_unavailable", "Flow video queue is unavailable.");
       const sameAccountConfirmed = (request.payload as { confirmSameAccount?: boolean }).confirmSameAccount;
       if (request.type === "flow.videoQueue.resume")
         return await dependencies.flowVideoQueue.resume(request.payload.preparedBatchId, request.payload.expectedRevision, sameAccountConfirmed);
       if (request.type === "flow.videoQueue.recheckAndResume")
         return await dependencies.flowVideoQueue.recheckAndResume(request.payload.preparedBatchId, request.payload.expectedRevision, sameAccountConfirmed);
+      if (request.type === "flow.videoQueue.confirmUpdatedReferenceAndResume") {
+        if (!dependencies.flowVideoQueue.confirmUpdatedReferenceAndResume)
+          throw new FoundationOperationError("worker_error", "flow_video_queue_recheck_unavailable", "Flow video reference confirmation is unavailable.");
+        return await dependencies.flowVideoQueue.confirmUpdatedReferenceAndResume(request.payload);
+      }
       if (request.type === "flow.videoQueue.retryPreAddPickerFailure")
         return await dependencies.flowVideoQueue.retryPreAddPickerFailure(request.payload.preparedBatchId, request.payload.expectedRevision, sameAccountConfirmed);
       if (request.type === "flow.videoQueue.verifyAttachedReferenceAndContinue")
         return await dependencies.flowVideoQueue.verifyAttachedReferenceAndContinue(request.payload.preparedBatchId, request.payload.expectedRevision, sameAccountConfirmed);
       return await dependencies.flowVideoQueue[request.type.slice("flow.videoQueue.".length) as "pause" | "stop"](request.payload.preparedBatchId, request.payload.expectedRevision);
+    }
     case "flow.videoQueue.reconcilePreAddFailure":
       if (!dependencies.flowVideoQueue) throw new FoundationOperationError("worker_error", "flow_video_queue_unavailable", "Flow video queue is unavailable.");
       return await dependencies.flowVideoQueue.reconcilePreAddFailure(request.payload.preparedBatchId, request.payload.expectedRevision);

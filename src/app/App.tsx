@@ -985,6 +985,7 @@ export function VideosView({
               if (session.getSnapshot().source === batch.videoSourceText)
                 session.clear();
             }}
+            onPreparedBatchUpdated={loadPreparedBatch}
           />
         ) : null}
       </section>

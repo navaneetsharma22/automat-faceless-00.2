@@ -187,7 +187,10 @@ describe("flowVideoGalleryCandidateInPage", () => {
       candidate: { id: mediaId, url: galleryUrl },
     });
     expect(top).toBeGreaterThanOrEqual(2200);
-    expect(scrollEvents.length).toBeGreaterThan(0);
+    expect(scrollEvents.some((value) => value > 0 && value < 554)).toBe(true);
+    for (let i = 1; i < scrollEvents.length; i++) {
+      expect(scrollEvents[i]! - scrollEvents[i - 1]!).toBeLessThanOrEqual(100);
+    }
     expect(navTop).toBe(0);
   });
 

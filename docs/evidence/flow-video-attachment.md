@@ -586,3 +586,139 @@ Verification after Phase 1.2 edit:
 - Scoped ESLint (`tests/unit/flowVideoGalleryCandidate.test.ts`, `tests/integration/flowVideoReferenceAttachment.test.ts`, `src/background/handlers/flowVideoAttachment.ts`): **0 errors** in both test files and on modified lines `1–335` of `flowVideoAttachment.ts` (`12` pre-existing `no-empty` errors remain on untouched lines `611, 619, 622, 625, 628, 631, 771, 831–835`).
 - Production build (`node tools/build.mjs`): **PASS**, build ID **`automat-faceless-0.1.0-mxk1560j`** (`8` JS bundles).
 - Live execution of build `automat-faceless-0.1.0-mxk1560j`: **NOT_RUN** (extension reload and **Resume** from Shot 3 remain to be verified by the user in Chrome).
+
+## Smooth gallery scrolling & Shot 3 live `candidate_bytes_mismatch` diagnosis — 12 December 2026
+
+Live Chrome feedback on build `automat-faceless-0.1.0-mxk1560j`:
+1. Gallery scrolling on `DIV.cdk-virtual-scrollable.page-container` succeeded in locating Shot 3 (`Media ID: d7691480-5d78-4314-86ce-6745da37df9c`), but instantaneous `0.5 * clientHeight` jumps every `120ms` scrolled too abruptly.
+2. Shot 3 blocked at `candidate_bytes_mismatch` and **Recheck & Resume** reported `reference_recheck_did_not_match`. User-supplied **Bounded candidate byte comparison** / **Inspect reference bytes** output established:
+   - Route: `verified_document_same_origin`, Media ID: `d7691480-5d78-4314-86ce-6745da37df9c`, MIME: `image/webp`, Dimensions: `1376×768 / 1376×768`.
+   - Expected / saved bytes: `1276906` B (SHA-256 `558d1ccc...8690a0`); actual candidate bytes from both `observed_detail_image (s1600_rw)` and `synthesized_fallback (s1600_rw)` (HTTP 200): `1276908` B (SHA-256 `2390cd54...06ff43c`, `webp_sha256_mismatch`).
+   - Exact SHA-256 verification remains unchanged (zero relaxation of byte-hash checks); re-saving Shot 3's reference in **References → Flow images** is required to capture Flow's current `1276908` B representation unless a separate user-approved policy/workflow update is requested.
+
+Changes implemented:
+- `src/background/handlers/flowVideoAttachment.ts` (`flowVideoGalleryCandidateInPage` only): replaced single-jump `scrollTop = Math.min(maxTop, index * step)` steps with smooth multi-frame incremental scrolling (`emitScroll` helper + `7` frames × `20ms` glide + `70ms` settle for galleries `<= 40` stops, scaling cleanly to `4` × `10ms` + `45ms` for larger galleries; skips redundant initial wait when starting at `scrollTop = 0`).
+- `tests/unit/flowVideoGalleryCandidate.test.ts`: added incremental step-smoothness assertions on `.cdk-virtual-scrollable.page-container` scroll events (`step <= 100px` per event with intermediate values between `0` and `554`).
+
+Verification after edit:
+- Focused offline Vitest suites: **6 files / 190 tests PASS** (`tests/integration/flowVideoRebind.test.ts` 11/11, `tests/integration/flowVideoQueue.test.ts` 40/40, `tests/unit/flowVideoAttachmentStructure.test.ts` 3/3, `tests/unit/flowVideoGalleryCandidate.test.ts` 6/6, `tests/integration/flowVideoReferenceAttachment.test.ts` 59/59, `tests/unit/flowVideoReference.test.ts` 71/71).
+- Typecheck (`tsc --noEmit` & `tsc -b`): **PASS** (0 errors).
+- Scoped ESLint (`tests/unit/flowVideoGalleryCandidate.test.ts`, `src/background/handlers/flowVideoAttachment.ts`): **0 errors** in test file and on modified lines `1–350` of `flowVideoAttachment.ts` (`12` pre-existing `no-empty` errors remain on untouched lines `628–852`).
+- Production build (`node tools/build.mjs`): **PASS**, build ID **`automat-faceless-0.1.0-mxk32mjo`** (`8` JS bundles).
+- Live execution of build `automat-faceless-0.1.0-mxk32mjo`: **NOT_RUN** pending Chrome extension reload and test.
+
+## User-confirmed updated Flow reference bytes recovery (`confirmUpdatedReferenceAndResume`) — 12 December 2026
+
+Following user confirmation (`"Option 2 implement kar"`) after Shot 3 repeatedly failed `recheckAndResume` with `reference_recheck_did_not_match` due to Google Flow's `s1600_rw` dynamic WebP CDN returning `1276908` B instead of the previously saved `1276906` B for the exact same `Media ID` (`d7691480-5d78-4314-86ce-6745da37df9c`, `1376×768`, `image/webp`):
+
+1. **Strict automatic checks preserved unchanged**: `attachReference` and `recheckAndResume` still enforce exact SHA-256 byte matching and fail closed on any byte mismatch (`candidate_bytes_mismatch` / `reference_recheck_did_not_match`).
+2. **Explicit user-confirmed recovery path implemented**:
+   - `src/shared/messages.ts`, `src/shared/schemas.ts`: added `flow.videoQueue.confirmUpdatedReferenceAndResume` (`60_000ms` timeout, strict UUID & 64-hex SHA-256 payload).
+   - `src/background/handlers/flowVideoAttachment.ts`: extracted shared `inspectPreIntentCandidate`, added optional `fallbackAcceptSha256` support inside `acquireCandidateBytes`, and added `captureUpdatedSameIdentityReferenceBytes` enforcing: `candidate_bytes_mismatch` status, zero existing attachment operation (`operation === undefined`), single-use `referenceId` in the prepared batch, exact saved SHA-256 match, exact canonical resource key hash match against `pinned.observedSourceSha256`, exact `mimeType`, valid media file signature (`flowReferenceSignatureValid`), exact positive `width × height` equality, TOCTOU equality with `expectedCandidateSha256`, and post-capture document/target/route/queue revalidation.
+   - `src/storage/repositories.ts`: added `updateFlowVideoReferenceAndResumeQueue` atomically updating `pinnedReferenceMedia`, only the single item's `reference` in `preparedVideoBatches`, and `flowVideoQueues` (`state: "waiting"`, `priorReason: "candidate_bytes_mismatch"`, preserving existing `Sent` items and `byteMismatchDiagnostic`) inside a single Dexie transaction after verifying pre-state snapshots and SHA-256.
+   - `src/background/handlers/flowVideoQueue.ts`, `src/background/handlers/connections.ts`, `src/background/index.ts`: extracted shared pre/post recovery revalidation helpers and wired `confirmUpdatedReferenceAndResume` (including `confirmSameAccount` reload-rebind guard).
+   - `src/app/features/video-batch/FlowPreparedBatchReview.tsx`, `src/app/features/video-batch/PreparedBatchReview.tsx`, `src/app/App.tsx`: added **Accept updated Flow bytes & Resume** (and identity/dimension summary note) alongside **Recheck & Resume** only when MIME and dimensions match, refreshing prepared batch metadata via `onPreparedBatchUpdated`.
+3. **Offline tests added**:
+   - `tests/integration/flowVideoReferenceAttachment.test.ts`: verified strict `recheckAndResume` refusal, atomic 2-byte WebP drift confirmation & Shot 2 dispatch while preserving Shot 1 `Sent` receipt, and fail-closed rejections for `reference_source_identity_changed`, `reference_dimensions_mismatch`, `reference_mime_mismatch`, `reference_signature_invalid`, `candidate_bytes_changed_since_diagnostic`, `failed_item_has_existing_operation`, `shared_reference_id_not_recoverable`, and `flow_same_account_confirmation_required` + rebound success with `confirmSameAccount: true`.
+   - `tests/unit/destinationPresentation.test.tsx`: verified **Accept updated Flow bytes & Resume** rendering, payload dispatch, `onPreparedBatchUpdated` invocation, and hiding when dimensions differ.
+
+Verification after edit:
+- Focused offline Vitest suites: **9 files / 276 tests PASS** (`tests/integration/flowVideoQueue.test.ts` 40/40, `tests/integration/vidsVideoQueue.test.ts` 54/54, `tests/unit/messages.test.ts` 12/12, `tests/integration/flowVideoRebind.test.ts` 11/11, `tests/unit/flowVideoAttachmentStructure.test.ts` 3/3, `tests/unit/destinationPresentation.test.tsx` 18/18, `tests/unit/flowVideoGalleryCandidate.test.ts` 6/6, `tests/integration/flowVideoReferenceAttachment.test.ts` 61/61, `tests/unit/flowVideoReference.test.ts` 71/71).
+- Typecheck (`tsc --noEmit` & `tsc -b`): **PASS** (0 errors).
+- Scoped ESLint (`src/shared/messages.ts`, `src/shared/schemas.ts`, `src/storage/repositories.ts`, `src/background/handlers/flowVideoQueue.ts`, `src/background/handlers/connections.ts`, `src/background/index.ts`, `src/app/features/video-batch/FlowPreparedBatchReview.tsx`, `src/app/features/video-batch/PreparedBatchReview.tsx`, `src/app/App.tsx`, `tests/integration/flowVideoReferenceAttachment.test.ts`, `tests/unit/destinationPresentation.test.tsx`, `tests/unit/flowVideoGalleryCandidate.test.ts`): **PASS** (`0` errors, `0` warnings); `src/background/handlers/flowVideoAttachment.ts` has `0` errors on all modified lines (`12` pre-existing `no-empty` errors remain on untouched lines `632–856`).
+- Production build (`node tools/build.mjs`): **PASS**, build ID **`automat-faceless-0.1.0-mxk4lq4w`** (`8` JS bundles).
+- Live browser execution of **`automat-faceless-0.1.0-mxk4lq4w`**: **NOT_RUN**.
+
+## Rotating `/asb/` preview token handling for Option 2 — 12 December 2026
+
+- **Live observation (`automat-faceless-0.1.0-mxk4lq4w`)**:
+  Clicking **Accept updated Flow bytes & Resume** on Shot 3 (`d7691480-5d78-4314-86ce-6745da37df9c`, `1276906 B -> 1276908 B`, `1376x768`, `image/webp`) failed with `Queue action failed at queue_action: reference_source_identity_changed`.
+- **Root cause**:
+  Pinning hashed the volatile `/asb/<token>` preview URL into `pinned.observedSourceSha256`. Google Flow rotates ephemeral `/asb/` preview tokens across sessions/reloads while preserving the permanent `data-media-id` UUID (`providerAssetId`), so strict equality against `pinned.observedSourceSha256` rejected the exact same media asset.
+- **Smallest fix**:
+  - `src/background/handlers/flowVideoAttachment.ts` (`inspectPreIntentCandidate`, `captureUpdatedSameIdentityReferenceBytes`): keep `flowReferenceResource(resolved.candidate.url, pinned.providerAssetId!)` validation (HTTPS, allowed Flow CDN/origin, and exact `flow-content.google` media UUID equality) and return `verifiedResourceSha256` (`observedSourceSha256`) without rejecting rotated `/asb/` tokens for the already-verified `providerAssetId`.
+  - `src/background/handlers/flowVideoQueue.ts` (`confirmUpdatedReferenceAndResume`): update `nextPinned.observedSourceSha256` to `captured.observedSourceSha256` when present while keeping `attachReference` and `recheckAndResume` byte-hash checks strict.
+  - `tests/integration/flowVideoReferenceAttachment.test.ts`: added regression covering `/asb/` token rotation on `d7691480-5d78-4314-86ce-6745da37df9c` (`observedSourceSha256` updated, Shot 2 dispatched) and kept fail-closed checks on `reference_origin_unsupported` and `reference_media_id_mismatch`.
+- **Offline verification after final code edit**:
+  - `node ./node_modules/vitest/vitest.mjs run ...` across `9` files: `277` tests PASS (`flowVideoReferenceAttachment.test.ts` `62/62`).
+  - `tsc --noEmit` & `tsc -b`: PASS (`0` errors).
+  - Scoped ESLint: `0` errors on `src/background/handlers/flowVideoQueue.ts` and `tests/integration/flowVideoReferenceAttachment.test.ts`; `12` pre-existing `no-empty` errors remain on untouched lines `632-856` of `src/background/handlers/flowVideoAttachment.ts` (`0` errors on edited lines).
+  - `node tools/build.mjs`: PASS, build ID **`automat-faceless-0.1.0-mxk6g8jh`** (`8` JS bundles).
+  - Live Chrome execution on **`automat-faceless-0.1.0-mxk6g8jh`**: **NOT_RUN**.
+
+## Flow Asset Picker Settle & Virtual-Scroll Stabilization (Option A) — 12 December 2026
+
+- **Prior live evidence (`automat-faceless-0.1.0-mxk6g8jh`)**:
+  - `prepared:default:fa5e0530-bedd-4d90-aadb-c42c9c2fc980` (`8` paired shots, target `flow.google.com/project/ebd4f9a3-b343-4e15-a772-67571ea63287`): run 1 sent Shots `1–3` and paused at Shot `4` with `picker_selected_preview_mismatch` (`media_1797067448169_1179c4c3.jpg`) while `Mist-wrapped Amazon ...` was selected in `media_1797067434006_f53e48f9.jpg`; second live run (`media_1797067801772_4f749034.jpg`, plus user-pasted status `Shot 1..8: Sent`) dispatched all `8 / 8` prompts cleanly (`USER_REPORTED_PASS`).
+- **Smallest stabilization changes**:
+  - `src/background/handlers/flowVideoAttachment.ts` (`flowVideoAttachmentActionInPage`):
+    - Increased `selectRow` detail preview + `Add to prompt` readiness polling from `40 × 50ms` (`2,000ms`) to `120 × 50ms` (`6,000ms`) so slow cold preview loads/transitions settle before failing with `picker_selected_preview_mismatch`.
+    - Updated `findExactRow` virtualized Asset Picker scrolling from `Math.min(12, ...)` at `0.8 * clientHeight` to overlapping `Math.floor(scroller.clientHeight * 0.75)` steps capped at `48` (`if (maxTop <= 0) return {}`), preventing mid-list rows from being jumped over in tall pickers.
+  - `tests/unit/flowVideoReference.test.ts`:
+    - Converted 3 real-timer mismatch/not-ready failure tests to `vi.useFakeTimers()` (`vi.advanceTimersByTimeAsync(7_000)`) and added regressions for `3,500ms` delayed preview transitions and tall `10,000px` virtualized pickers beyond `12` steps.
+- **Verification after final code edit**:
+  - Focused Vitest (`7` files / `213` tests PASS): `flowVideoReference.test.ts` (`73`), `flowVideoReferenceAttachment.test.ts` (`62`), `flowVideoQueue.test.ts` (`40`), `destinationPresentation.test.tsx` (`18`), `flowVideoRebind.test.ts` (`11`), `flowVideoGalleryCandidate.test.ts` (`6`), `flowVideoAttachmentStructure.test.ts` (`3`).
+  - `tsc --noEmit` & `tsc -b`: PASS (`0` errors).
+  - Scoped ESLint: `0` errors on `tests/unit/flowVideoReference.test.ts`; `12` pre-existing `no-empty` errors remain on `632–857` of `src/background/handlers/flowVideoAttachment.ts` (`0` new errors).
+  - `node tools/build.mjs`: PASS — build ID **`automat-faceless-0.1.0-mxk812mr`** (`8` JS bundles).
+  - Live Chrome execution on **`automat-faceless-0.1.0-mxk812mr`**: **NOT_RUN**.
+
+## Flow Video Split-Window & Background `waiting_for_tab` Visibility Recovery — 12 December 2026
+
+- **Goal**:
+  Preserve split-window operation (`document.visibilityState === "visible"` while working in another side-by-side window) and prevent hidden/background-tab throttling from dropping Flow Video queues into manual `paused`/`failed` recovery when no click or generation activation occurred.
+- **Changes implemented (Flow Video scope only; Flow Images, Vids, Clip Cutter, Downloads untouched)**:
+  - `src/domain/jobs/videoQueue.ts`: Added `"waiting_for_tab"` to `VIDEO_QUEUE_STATES`.
+  - `src/background/handlers/flowVideoAttachment.ts` (`readTabHidden` + pre-click checks): If pre-intent checks (`candidate_missing`, `candidate_search_incomplete`, `reference_detail_not_opened`, `reference_detail_image_incomplete`, `reference_gallery_restore_failed`, `composer_unavailable`, `attachment_control_unavailable`) or proven pre-Add picker/chip failures (`addClickAttempted: false`) fail while `document.visibilityState === "hidden"` in the bound Flow document, atomically persist `pre_add_failure_reconciled` (`addClickAttempted: false`) when an operation was claimed and return `{ status: "waiting_for_tab", reason: "flow_waiting_for_tab" }`. Post-click / uncertain Add outcomes stay strictly non-retryable.
+  - `src/background/handlers/flowVideo.ts` (`readTabHidden` + pre-intent checks in `generateOnce`): Before `claimFlowVideoGenerationIntent`, if `!ref`, pure pre-input `enter` block (`outcome === "blocked" && inputMethod === "none"`), `composer !== "identified"`, `generate_disabled` (`readinessDisabled: true`), or button control absence happens while `document.visibilityState === "hidden"`, return `{ status: "waiting_for_tab", reason: "flow_waiting_for_tab" }` without modifying Flow Images shared `activateFlowImageGenerate` or `promptEntry.ts`.
+  - `src/background/handlers/flowVideoQueue.ts`: Clears alarms during `"waiting_for_tab"`, adds serialized `onTargetVisible(tabId)` preserving `readinessDeadlineAt` timeouts and `VIDEO_QUEUE_DISPATCH_GAP_MS` cooldowns without replaying `Sent` shots, allows `"waiting_for_tab"` in `Pause`/`Stop`/`Resume`, and leaves `"waiting_for_tab"` intact across worker restart.
+  - `src/background/index.ts`: Wired `chrome.tabs.onActivated` and `chrome.windows.onFocusChanged` to call `flowVideoQueue.onTargetVisible(tabId)` alongside preserved `vidsVideoQueue.onTargetVisible(tabId)`.
+  - `src/app/features/video-batch/FlowPreparedBatchReview.tsx`: Renders `"Waiting for Flow tab"` status badge, Split-View / tab-focus banner, and `Pause` / `Stop queue` controls.
+- **Regressions & Checks after final edit**:
+  - `tsc --noEmit` & `tsc -b`: PASS (`0` errors).
+  - Focused Vitest (`10` files / `295` tests PASS):
+    - `tests/integration/flowVideoQueue.test.ts` (`43`)
+    - `tests/integration/flowVideoReferenceAttachment.test.ts` (`63`)
+    - `tests/unit/flowVideoReference.test.ts` (`73`)
+    - `tests/integration/vidsVideoQueue.test.ts` (`54`)
+    - `tests/unit/destinationPresentation.test.tsx` (`19`)
+    - `tests/unit/messages.test.ts` (`12`)
+    - `tests/unit/flowTimedInspection.test.ts` (`11`)
+    - `tests/integration/flowVideoRebind.test.ts` (`11`)
+    - `tests/unit/flowVideoGalleryCandidate.test.ts` (`6`)
+    - `tests/unit/flowVideoAttachmentStructure.test.ts` (`3`)
+  - Scoped ESLint: `0` errors on `videoQueue.ts`, `flowVideo.ts`, `flowVideoQueue.ts`, `index.ts`, `FlowPreparedBatchReview.tsx`, `flowVideoQueue.test.ts`, `flowVideoReferenceAttachment.test.ts`, and `destinationPresentation.test.tsx`; `0` new errors in `flowVideoAttachment.ts` (`12` pre-existing `no-empty` errors remain on `632–857`).
+  - Production build (`node tools/build.mjs`): PASS — build ID **`automat-faceless-0.1.0-mxk95pln`** (`8` JS bundles).
+  - Live Chrome execution (`automat-faceless-0.1.0-mxk95pln`): **NOT_RUN**.
+
+## Flow Asset Picker Centering, Virtual-Row Reacquisition & Inactive-Row Retry (`Expected row active: false`) — 12 December 2026
+
+- **Live observation (`automat-faceless-0.1.0-mxk95pln`, `prepared:default:0a774e6e-64c4-45be-afee-d4583b33137c`)**:
+  - Shots `1–3` dispatched `Sent`; Shot `4` paused twice with `picker_selected_preview_mismatch` (no `Add to prompt` activation).
+  - User-supplied `pickerDiagnostic` reported `Rows total / matching / active: 18 / 1 / 1`, `Expected row active: false`, `Expected row media ID: missing`, `Row keys: expected / unexpected: 1 / 0`, `Preview keys: expected / unexpected: 0 / 1`, `Preview present / visible / loaded: true / true / true`, and `Add buttons found (not clicked): 1`.
+  - User-supplied live DevTools `cdk-virtual-scroll-viewport` inspection (`vh: 1107`, `scroller: { top: 485, bottom: 1000, st: 0, sh: 1824, ch: 515 }`) showed `activeIdx: 4` (`<button class="asset-item asset-item-active" aria-selected="false">`) while virtualized buffer rows `11–14` (`top: 1013..1205`) were already mounted below `scroller.bottom = 1000`.
+- **Root cause**:
+  - `selectRow` in `src/background/handlers/flowVideoAttachment.ts` called `row.scrollIntoView({ block: "nearest", inline: "nearest" })` and immediately clicked the original `row` handle synchronously with default `(0, 0)` click behavior. Because offscreen virtual-buffer rows trigger `cdk-virtual-scroll-viewport` scrolling/recycling or sit clipped at the scroller bottom edge (`1000`), Angular ignored the synchronous click on the pre-scroll / displaced node and kept row `4` (`asset-item-active`) active instead of switching the detail preview.
+- **Smallest fix**:
+  - `src/background/handlers/flowVideoAttachment.ts` (`flowVideoAttachmentActionInPage`):
+    - Hoisted `isActive(row)` helper.
+    - Updated `selectRow` to `async selectRow(row)` using `scrollIntoView({ block: "center", inline: "nearest" })`, awaiting `140ms` when centering/scroll movement occurs, reacquiring the live matching row via `read().row` after settling, and calling `clickRowTarget(liveRow)` (which focuses with `{ preventScroll: true }`, dispatches `pointerdown`/`mousedown`/`pointerup`/`mouseup` using the live row bounding-box center `(clientX, clientY)` with a safe fallback when `UIEventInit.view` is rejected by a proxied `Window`, then triggers `.click()`).
+    - Preserved strict `sameAssetUrl(preview)` and single-Add verification: inside the `120 × 50ms` settle loop, performs at most one bounded `selectRow` retry (`i === 10`, `!retriedRowSelection`) only when `selected.row` is not `isActive` while another visible row remains `isActive`.
+  - `tests/unit/flowVideoReference.test.ts`:
+    - Added unit test verifying virtualized row replacement during `scrollIntoView({ block: "center" })`, `mousedown` delivery with centered `(175, 744)` bounding-box coordinates on the live replacement row, bounded single retry when the decoy row remains `asset-item-active`, and single `Add to prompt` activation after verified preview switch.
+- **Verification after final code edit**:
+  - `tsc --noEmit` & `tsc -b`: PASS (`0` errors).
+  - Focused Vitest (`10` files / `296` tests PASS):
+    - `tests/unit/flowVideoReference.test.ts` (`74`)
+    - `tests/integration/flowVideoReferenceAttachment.test.ts` (`63`)
+    - `tests/integration/flowVideoQueue.test.ts` (`43`)
+    - `tests/integration/vidsVideoQueue.test.ts` (`54`)
+    - `tests/unit/destinationPresentation.test.tsx` (`19`)
+    - `tests/unit/messages.test.ts` (`12`)
+    - `tests/unit/flowTimedInspection.test.ts` (`11`)
+    - `tests/integration/flowVideoRebind.test.ts` (`11`)
+    - `tests/unit/flowVideoGalleryCandidate.test.ts` (`6`)
+    - `tests/unit/flowVideoAttachmentStructure.test.ts` (`3`)
+  - Scoped ESLint: `0` errors across `videoQueue.ts`, `flowVideo.ts`, `flowVideoQueue.ts`, `index.ts`, `FlowPreparedBatchReview.tsx`, `flowVideoReference.test.ts`, `flowVideoReferenceAttachment.test.ts`, `flowVideoQueue.test.ts`, and `destinationPresentation.test.tsx`; `0` errors on edited lines in `flowVideoAttachment.ts` (`6` pre-existing `no-empty` errors remain on untouched lines `860` and `920–924`).
+  - Production build (`node tools/build.mjs`): PASS — build ID **`automat-faceless-0.1.0-mxkas4o4`** (`8` JS bundles).
+  - Live Chrome execution on **`automat-faceless-0.1.0-mxkas4o4`**: **NOT_RUN**.

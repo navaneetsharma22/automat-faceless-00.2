@@ -22,6 +22,7 @@ export type PreparedBatchReviewProps = {
   currentVideoSourceHash?: string;
   currentImageSourceBatchId?: string;
   onQueueCleared?: (batch: PreparedVideoBatchRecord) => void;
+  onPreparedBatchUpdated?: () => void | Promise<void>;
 };
 
 type AttachmentOperationSnapshot = {
@@ -45,7 +46,7 @@ type AttachmentOperationSnapshot = {
 type VideoQueueSnapshot = {
   queueId: string;
   preparedBatchId: string;
-  state: "ready" | "waiting" | "sent" | "paused" | "blocked" | "stopped" | "completed";
+  state: "ready" | "waiting" | "waiting_for_tab" | "sent" | "paused" | "blocked" | "stopped" | "completed";
   pauseReason?: string;
   nextActionAt: number | null;
   revision: number;
@@ -123,6 +124,7 @@ export function FlowPreparedBatchReview({
   currentVideoSourceHash,
   currentImageSourceBatchId,
   onQueueCleared,
+  onPreparedBatchUpdated,
 }: PreparedBatchReviewProps) {
   const isStaleSource =
     (currentVideoSourceHash &&
@@ -248,6 +250,69 @@ export function FlowPreparedBatchReview({
     }
   }
 
+  async function runConfirmUpdatedReferenceAndResume(): Promise<boolean> {
+    if (
+      !failedMismatchItem ||
+      !failedMismatchPreparedItem ||
+      !latestMismatchDiagnostic ||
+      videoQueueBusy ||
+      referenceInspectionBusy !== null
+    ) {
+      return false;
+    }
+    setVideoQueueBusy(true);
+    setVideoQueueAction("confirmUpdatedReferenceAndResume");
+    setVideoQueueError(null);
+    setVideoQueueErrorStage(null);
+    setVideoQueueNotice(null);
+    try {
+      const result = await persistenceClient.request(
+        "flow.videoQueue.confirmUpdatedReferenceAndResume",
+        {
+          preparedBatchId: preparedBatch.id,
+          expectedRevision: videoQueue?.revision ?? -1,
+          expectedReferenceId: failedMismatchPreparedItem.reference.referenceId,
+          expectedSavedSha256: failedMismatchPreparedItem.reference.sha256,
+          expectedCandidateSha256: latestMismatchDiagnostic.candidateBytesSha256,
+          ...(sameAccountConfirmed ? { confirmSameAccount: true } : {}),
+        },
+      );
+      if (result) {
+        const queue = result as VideoQueueSnapshot;
+        if (!queueMatchesPreparedBatch(queue, preparedBatch)) {
+          setVideoQueue(null);
+          setQueueLoadState("mismatch");
+          return false;
+        }
+        await onPreparedBatchUpdated?.();
+        setVideoQueue(queue);
+        setQueueLoadState("loaded");
+        setVideoQueueNotice(
+          queue.state === "waiting" || queue.state === "sent"
+            ? `Accepted updated Flow bytes for Shot ${failedMismatchItem.shotId} after same-identity verification and resumed queue.`
+            : `Updated reference verification completed, but queue remains ${queue.state}${queue.pauseReason ? ` (${queue.pauseReason})` : ""}.`,
+        );
+        return true;
+      }
+      return false;
+    } catch (error) {
+      const code =
+        error instanceof FoundationClientError && /^[a-z0-9_]{1,64}$/.test(error.code)
+          ? error.code
+          : "queue_request_failed";
+      setVideoQueueError(code);
+      const stage =
+        error instanceof FoundationClientError && /^[a-z0-9_]{1,64}$/.test(error.stage ?? "")
+          ? error.stage!
+          : null;
+      setVideoQueueErrorStage(stage);
+      return false;
+    } finally {
+      setVideoQueueBusy(false);
+      setVideoQueueAction(null);
+    }
+  }
+
   async function clearBlockedVideoQueue() {
     if (videoQueue?.state !== "blocked" || videoQueueBusy) return false;
     const stopped = await runVideoQueue("stop");
@@ -277,6 +342,26 @@ export function FlowPreparedBatchReview({
   const recheckableFailure = failedQueueItems.length === 1 &&
     failedQueueItems[0]?.reason === "candidate_bytes_mismatch" &&
     !videoQueue?.items.some((item) => item.state === "uncertain");
+  const failedMismatchItem = recheckableFailure ? failedQueueItems[0] : undefined;
+  const failedMismatchPreparedItem = failedMismatchItem
+    ? preparedBatch.items.find((entry) => entry.itemId === failedMismatchItem.itemId)
+    : undefined;
+  const latestMismatchDiagnostic = failedMismatchItem
+    ? referenceInspection[failedMismatchItem.itemId]?.matches === false &&
+      referenceInspection[failedMismatchItem.itemId]?.diagnostic
+      ? referenceInspection[failedMismatchItem.itemId]!.diagnostic
+      : failedMismatchItem.byteMismatchDiagnostic
+    : undefined;
+  const confirmableBytesDrift = Boolean(
+    failedMismatchItem &&
+      failedMismatchPreparedItem &&
+      latestMismatchDiagnostic &&
+      latestMismatchDiagnostic.candidateBytesSha256 !== failedMismatchPreparedItem.reference.sha256 &&
+      latestMismatchDiagnostic.mimeType === failedMismatchPreparedItem.reference.mimeType &&
+      latestMismatchDiagnostic.candidateWidth === failedMismatchPreparedItem.reference.width &&
+      latestMismatchDiagnostic.candidateHeight === failedMismatchPreparedItem.reference.height &&
+      latestMismatchDiagnostic.candidateByteSize > 0,
+  );
   const recoverablePreIntentResolutionFailure = videoQueue?.state === "paused" &&
     failedQueueItems.length === 1 &&
     (failedQueueItems[0]?.reason === "target_changed" || failedQueueItems[0]?.reason === "candidate_missing") &&
@@ -395,13 +480,18 @@ export function FlowPreparedBatchReview({
               </div>
               {queueIsLoaded && (!videoQueue || videoQueue.state === "ready") ? (
                 <Button type="button" disabled={videoQueueBusy} loading={videoQueueAction === "start"} loadingLabel="Starting" onClick={() => void runVideoQueue("start")}>Start</Button>
-              ) : videoQueue?.state === "waiting" ? (
+              ) : videoQueue?.state === "waiting" || videoQueue?.state === "waiting_for_tab" ? (
                 <div className={styles.videoQueueActions}>
                   <Button type="button" variant="secondary" disabled={videoQueueBusy} loading={videoQueueAction === "pause"} loadingLabel="Pausing" onClick={() => void runVideoQueue("pause")}>Pause</Button>
                   <Button type="button" variant="secondary" disabled={videoQueueBusy} onClick={() => void runVideoQueue("stop")}>Stop queue</Button>
                 </div>
               ) : videoQueue && (videoQueue.state === "paused" || videoQueue.state === "blocked") && recheckableFailure ? (
-                <Button type="button" disabled={videoQueueBusy || referenceInspectionBusy !== null || (videoQueueError === "flow_same_account_confirmation_required" && !sameAccountConfirmed)} loading={videoQueueAction === "recheckAndResume"} loadingLabel="Rechecking" onClick={() => void runVideoQueue("recheckAndResume")}>Recheck &amp; Resume</Button>
+                <div className={styles.videoQueueActions}>
+                  {confirmableBytesDrift ? (
+                    <Button type="button" disabled={videoQueueBusy || referenceInspectionBusy !== null || (videoQueueError === "flow_same_account_confirmation_required" && !sameAccountConfirmed)} loading={videoQueueAction === "confirmUpdatedReferenceAndResume"} loadingLabel="Updating & resuming" onClick={() => void runConfirmUpdatedReferenceAndResume()}>Accept updated Flow bytes &amp; Resume</Button>
+                  ) : null}
+                  <Button type="button" variant={confirmableBytesDrift ? "secondary" : undefined} disabled={videoQueueBusy || referenceInspectionBusy !== null || (videoQueueError === "flow_same_account_confirmation_required" && !sameAccountConfirmed)} loading={videoQueueAction === "recheckAndResume"} loadingLabel="Rechecking" onClick={() => void runVideoQueue("recheckAndResume")}>Recheck &amp; Resume</Button>
+                </div>
               ) : videoQueue && (videoQueue.state === "paused" || videoQueue.state === "blocked") && reconcilablePreAddFailure ? (
                 <Button type="button" disabled={videoQueueBusy} loading={videoQueueAction === "reconcilePreAddFailure"} loadingLabel="Reconciling" onClick={() => void runVideoQueue("reconcilePreAddFailure")}>Reconcile Shot 2 pre-Add failure</Button>
               ) : retryablePickerFailure ? (
@@ -437,6 +527,11 @@ export function FlowPreparedBatchReview({
             {queueLoadState === "error" ? <p className={styles.currentBlocker} role="alert">The saved Flow queue could not be read{queueReadFailure ? ` (${queueReadFailure.code}${queueReadFailure.stage ? ` at ${queueReadFailure.stage}` : ""})` : ""}. Queue controls are unavailable while its state is unresolved; the dashboard will retry automatically.</p> : null}
             {videoQueue ? (
               <>
+                {confirmableBytesDrift && failedMismatchItem && failedMismatchPreparedItem && latestMismatchDiagnostic ? (
+                  <p role="note">
+                    Flow served {latestMismatchDiagnostic.candidateByteSize} B (expected {failedMismatchPreparedItem.reference.byteSize} B) for the same {latestMismatchDiagnostic.candidateWidth}×{latestMismatchDiagnostic.candidateHeight} {latestMismatchDiagnostic.mimeType} media ({latestMismatchDiagnostic.candidateMediaId}). Confirm &ldquo;Accept updated Flow bytes &amp; Resume&rdquo; only after verifying it is the same image.
+                  </p>
+                ) : null}
                 {videoQueueNotice ? <p role="status">{videoQueueNotice}</p> : null}
                 {videoQueueError ? (
                   <p role="alert">
@@ -475,6 +570,9 @@ export function FlowPreparedBatchReview({
                     {nextQueueItem?.reason && (nextQueueItem.state === "failed" || nextQueueItem.state === "uncertain") ? <code>{nextQueueItem.reason}</code> : null}
                   </div>
                 </div>
+                {videoQueue.state === "waiting_for_tab" && !allPromptsSent ? (
+                  <p className={styles.queueChecking} role="status" aria-live="polite">Waiting for Flow tab — focus the Flow tab or keep Flow visible side-by-side in Split View to automatically continue without replaying Sent shots.</p>
+                ) : null}
                 {videoQueue.state === "waiting" && videoQueue.nextActionAt !== null && !activeQueueItem && !allPromptsSent ? (
                   <VideoDispatchClock deadline={videoQueue.nextActionAt} waitingForGenerate={Boolean(readinessQueueItem)} intervalMs={VIDEO_QUEUE_DISPATCH_GAP_MS} shotId={nextQueueItem?.shotId} />
                 ) : null}
@@ -701,6 +799,7 @@ function getVideoQueueStatus(
   if (queue.state === "blocked") return "Blocked";
   if (queue.state === "paused") return "Paused";
   if (queue.state === "stopped") return "Stopped";
+  if (queue.state === "waiting_for_tab") return "Waiting for Flow tab";
   if (active) return "Sending";
   if (readiness) return "Waiting for Generate";
   if (queue.state === "ready") return "Ready";
