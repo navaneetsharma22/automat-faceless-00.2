@@ -118,4 +118,104 @@ describe("flowVideoGalleryCandidateInPage", () => {
       reason: "candidate_ambiguous",
     });
   });
+
+  it("scrolls Flow's real .cdk-virtual-scrollable.page-container when cdk-virtual-scroll-viewport has maxTop === 0 and dispatches scroll + waits for lazy src hydration", async () => {
+    document.body.innerHTML = `
+      <mat-sidenav><div style="overflow-y:auto">nav</div></mat-sidenav>
+      <flow-project-shell>
+        <div class="cdk-virtual-scrollable page-container" style="overflow-y: auto">
+          <flow-project-page>
+            <cdk-virtual-scroll-viewport></cdk-virtual-scroll-viewport>
+          </flow-project-page>
+        </div>
+      </flow-project-shell>
+    `;
+    const shell = document.querySelector<HTMLElement>("flow-project-shell")!;
+    const nav = document.querySelector<HTMLElement>("mat-sidenav div")!;
+    const pageContainer = document.querySelector<HTMLElement>("div.cdk-virtual-scrollable.page-container")!;
+    const projectPage = document.querySelector<HTMLElement>("flow-project-page")!;
+    const viewport = document.querySelector<HTMLElement>("cdk-virtual-scroll-viewport")!;
+    for (const el of [shell, nav, pageContainer, projectPage, viewport]) {
+      layout(el);
+    }
+
+    let navTop = 0;
+    Object.defineProperties(nav, {
+      scrollHeight: { configurable: true, value: 2000 },
+      clientHeight: { configurable: true, value: 400 },
+      scrollTop: {
+        configurable: true,
+        get: () => navTop,
+        set: (v: number) => { navTop = v; },
+      },
+    });
+    Object.defineProperties(viewport, {
+      scrollHeight: { configurable: true, value: 5767 },
+      clientHeight: { configurable: true, value: 5767 },
+    });
+
+    let top = 0;
+    const scrollEvents: number[] = [];
+    Object.defineProperties(pageContainer, {
+      scrollHeight: { configurable: true, value: 5843 },
+      clientHeight: { configurable: true, value: 1108 },
+      scrollTop: {
+        configurable: true,
+        get: () => top,
+        set: (value: number) => {
+          top = value;
+        },
+      },
+    });
+    pageContainer.addEventListener("scroll", () => {
+      scrollEvents.push(top);
+      if (top >= 2200 && !viewport.querySelector("flow-image-tile")) {
+        const tile = document.createElement("flow-image-tile");
+        const img = document.createElement("img");
+        img.dataset.mediaId = mediaId;
+        layout(img);
+        tile.append(img);
+        viewport.append(tile);
+        setTimeout(() => {
+          img.src = galleryUrl;
+        }, 40);
+      }
+    });
+
+    await expect(flowVideoGalleryCandidateInPage(mediaId)).resolves.toMatchObject({
+      ok: true,
+      candidate: { id: mediaId, url: galleryUrl },
+    });
+    expect(top).toBeGreaterThanOrEqual(2200);
+    expect(scrollEvents.length).toBeGreaterThan(0);
+    expect(navTop).toBe(0);
+  });
+
+  it("scrolls generic overflow-y ancestor container and restores scrollTop on candidate_missing", async () => {
+    document.body.innerHTML = `
+      <div id="outer" style="overflow-y: auto">
+        <flow-project-page></flow-project-page>
+      </div>
+    `;
+    const outer = document.getElementById("outer")!;
+    const page = document.querySelector<HTMLElement>("flow-project-page")!;
+    layout(outer);
+    layout(page);
+    let top = 120;
+    Object.defineProperties(outer, {
+      scrollHeight: { configurable: true, value: 3000 },
+      clientHeight: { configurable: true, value: 900 },
+      scrollTop: {
+        configurable: true,
+        get: () => top,
+        set: (value: number) => { top = value; },
+      },
+    });
+
+    await expect(flowVideoGalleryCandidateInPage(mediaId)).resolves.toMatchObject({
+      ok: false,
+      reason: "candidate_missing",
+    });
+    expect(top).toBe(120);
+  });
 });

@@ -540,3 +540,49 @@ The reported live failure was `reference_detail_image_incomplete`. Source review
 The live values (same SHA-256 and length for expected/saved/candidate, 1344×756 WebP; `s0` PNG HTTP 200 with another hash; synthesized `s1600-rw` HTTP 403; observed gallery `s1600-rw` WebP HTTP 200 with matching hash) establish a representation and acquisition-path difference. They do not distinguish a slow decode from a stale detail view. The repair uses only the pinned, token-matched same-origin gallery URL and exact saved-byte SHA-256 verification; arbitrary URLs and hash bypass are not accepted. Existing attachment chip and Generate verification gates remain required.
 
 Offline regressions cover delayed decode, never-completing detail image, exact matching gallery WebP after incomplete detail, wrong gallery bytes with no Add, and guarded Shot 2 recovery preserving Shot 1's Sent receipt. Focused suite result: **130/130 PASS**; typecheck and diff check PASS. This is fixture evidence only. No live retry, Add, Generate, Resume, or extension reload was performed; live verification remains **NOT_RUN**.
+
+## Flow `/edit/` detail resolution, gallery restore, and reference-inspection timeout fix — 12 December 2026
+
+Investigated the live Flow Video Queue blocker where Shot 1 paused with `reference_original_unavailable`, the Flow tab transitioned to `https://flow.google.com/project/{projectId}/edit/{assetId}`, and **Inspect reference bytes** failed with `response_timeout`.
+
+User-supplied live Chrome DOM inspection on `/project/{id}/edit/{assetId}` and the `/project/{id}` gallery root established:
+1. The center viewer on `/edit/{assetId}` renders inside `<canvas>` (`no` standalone non-rail hero `<img>`), while the selected navigation rail thumbnail (`flow-navigation-rail-thumbnail button[aria-current="true"] img`) already renders the full `1376×768` `/asb/...=s1600-rw` image (`naturalWidth: 1376`, `naturalHeight: 768`).
+2. The top-left Back control is `<button aria-label="Back button to go to previous page"><mat-icon>arrow_back</mat-icon></button>` and the top-right exit button is `<button aria-label="Done editing">Done</button>`, alongside carousel arrows `aria-label="Previous media"` (`arrow_left`) and `aria-label="Next media"` (`arrow_right`).
+3. On the gallery root, `flow-base-prompt-box`, `flow-rich-text-editor [role="textbox"][aria-label="What do you want to create?"]`, `button[aria-label="Add ingredients to the prompt box"]`, `button[aria-label="Settings trigger"]`, `button[aria-label="Start generation"]`, and `flow-image-tile img[data-media-id]` remain present.
+
+Implemented minimal Flow-video-only fixes:
+- `src/platforms/flow/references.ts` (`flowResolveOriginalImageUrlInPage` & `flowRestoreGalleryAfterOriginalResolutionInPage` only):
+  - Added same-project `/project/{id}/edit/{editId}` detection, hero `<img>` discovery (retaining exact `mediaId` / `/asb` token equality and fail-closed ambiguity/mismatch/unclassified checks), rail `aria-current="true"` conflict detection, and — when a live `<canvas>` / non-hero `/edit/` view has no standalone hero `<img>` — strict fallback to the unique, visible, loaded (`complete && naturalWidth > 0 && naturalHeight > 0`), identity-verified (`classifyDetail === "accepted"` and `!isLh3Detail`) `flow-navigation-rail-thumbnail button[aria-current="true"] img` with its observed URL/srcset candidates passed to SHA-256 verification.
+  - Updated `flowRestoreGalleryAfterOriginalResolutionInPage` to support Flow's live `"Back button to go to previous page"` (`arrow_back`) and `"Done editing"` controls while rejecting carousel `"Previous media"` / `"Next media"` arrows and unsafe toolbar actions, trying `Escape` -> safe Back -> safe `Done` -> single `history.back()`, and refusing to return `ok: true` while still on `/edit/...`.
+- `src/background/handlers/flowVideoAttachment.ts`: added `isBoundFlowProjectGalleryUrl` excluding `/edit/...`; required gallery-root routes in `flowVideoGalleryCandidateInPage` (`gallery_root_required`), `resolveGalleryCandidate`, post-restore verification, `inspectReferenceBytes`, preflight, and pre-Add checks.
+- `src/shared/messages.ts` & `src/shared/messageClient.ts`: set `"flow.video.inspectReferenceBytes"` to `60_000ms` and `"flow.video.attachReference"` to `45_000ms`, and raised the `messageClient` upper clamp from `30_000ms` to `90_000ms`.
+
+Verification after Phase 1.1 edit:
+- Focused offline Vitest suites: **6 files / 196 tests PASS** (`tests/unit/flowVideoReference.test.ts` 71/71, `tests/integration/flowVideoReferenceAttachment.test.ts` 59/59, `tests/integration/flowVideoQueue.test.ts` 40/40, `tests/unit/messages.test.ts` 12/12, `tests/unit/flowVideoAttachmentStructure.test.ts` 3/3, `tests/integration/flowVideoRebind.test.ts` 11/11).
+- Typecheck (`tsc --noEmit` & `tsc -b`): **PASS** (0 errors).
+- Scoped ESLint (`src/platforms/flow/references.ts`, `tests/unit/flowVideoReference.test.ts`): **PASS** (0 errors).
+- Production build (`tsc -b; node tools/build.mjs`): **PASS**, build ID **`automat-faceless-0.1.0-mxjzdifl`** (`8` JS bundles).
+- Live execution of build `automat-faceless-0.1.0-mxjzdifl`: **NOT_RUN** (offline fixtures and sanitized live DOM JSON verified; end-to-end live retry/Add/Generate on the new build remains to be checked by the user in Chrome).
+
+## Flow virtualized gallery `.cdk-virtual-scrollable.page-container` scroll fix — 12 December 2026
+
+On live Chrome test of build `automat-faceless-0.1.0-mxjzdifl`, Shots 1 and 2 reached `Sent` (`2 of 14 prompts sent`), then Shot 3 paused with `candidate_missing` because Google Flow scrolled the project gallery back to the top (`scrollTop = 0`) after dispatch/generation start.
+
+User-supplied live Chrome DOM telemetry on the Flow gallery root established:
+1. `DIV.cdk-virtual-scrollable.page-container` has `overflowY: "auto"`, `scrollHeight: 5843`, `clientHeight: 1108`, `scrollTop: 0` (the real scrollable container).
+2. `CDK-VIRTUAL-SCROLL-VIEWPORT` has `overflowY: "visible"`, `scrollHeight: 5767`, `clientHeight: 5767`, `scrollTop: 0` (`maxTop === 0`).
+3. Only `tilesNow: 18` virtualized cards are mounted in the DOM at `scrollTop = 0`.
+
+Cause: `flowVideoGalleryCandidateInPage` only queried `cdk-virtual-scroll-viewport`, whose `maxTop === 0` caused scrolling to be skipped and off-screen shots to return `candidate_missing`.
+
+Changes implemented:
+- `src/background/handlers/flowVideoAttachment.ts` (`flowVideoGalleryCandidateInPage` only): prioritized real scroll containers (`.cdk-virtual-scrollable.page-container`, `.cdk-virtual-scrollable`, `overflow-y: auto|scroll|overlay` ancestors/descendants sorted by `scrollHeight`, fallback `cdk-virtual-scroll-viewport`, and `document.scrollingElement`) while excluding `mat-sidenav`, `nav`, `[role='navigation']`, `flow-base-prompt-box`, and `[role=listbox][aria-label='Asset list']`; preserved `0.5 * clientHeight` step overlap, `scroll` event dispatch, `120ms` virtual scroll render settle, lazy `img.src` hydration settle (`readSettled()` up to 3×60ms), `maxChecksPerScroller = 256` bound (`candidate_search_incomplete`), and `scrollTop` restoration when not found.
+- `tests/unit/flowVideoGalleryCandidate.test.ts`: added unit tests for scrolling `DIV.cdk-virtual-scrollable.page-container` when `cdk-virtual-scroll-viewport` has `maxTop === 0` (with sidebar exclusion and delayed `img.src` hydration) and generic `overflow-y: auto` ancestor scroll restoration.
+- `tests/integration/flowVideoReferenceAttachment.test.ts`: adjusted the fake-timer loop increment in `"honors the 60s inspectReferenceBytes budget without hitting a 30s response_timeout and verifies SHA-256 before Add"` from `1_000ms` (`step < 50`) to `250ms` (`step < 240`) so `fake-indexeddb` `setImmediate` hops do not inflate fake elapsed time into `flow.video.attachReference`'s `45_000ms` timeout.
+
+Verification after Phase 1.2 edit:
+- Focused offline Vitest suites: **6 files / 190 tests PASS** (`tests/integration/flowVideoRebind.test.ts` 11/11, `tests/integration/flowVideoQueue.test.ts` 40/40, `tests/unit/flowVideoAttachmentStructure.test.ts` 3/3, `tests/unit/flowVideoGalleryCandidate.test.ts` 6/6, `tests/integration/flowVideoReferenceAttachment.test.ts` 59/59, `tests/unit/flowVideoReference.test.ts` 71/71).
+- Typecheck (`tsc --noEmit` & `tsc -b`): **PASS** (0 errors).
+- Scoped ESLint (`tests/unit/flowVideoGalleryCandidate.test.ts`, `tests/integration/flowVideoReferenceAttachment.test.ts`, `src/background/handlers/flowVideoAttachment.ts`): **0 errors** in both test files and on modified lines `1–335` of `flowVideoAttachment.ts` (`12` pre-existing `no-empty` errors remain on untouched lines `611, 619, 622, 625, 628, 631, 771, 831–835`).
+- Production build (`node tools/build.mjs`): **PASS**, build ID **`automat-faceless-0.1.0-mxk1560j`** (`8` JS bundles).
+- Live execution of build `automat-faceless-0.1.0-mxk1560j`: **NOT_RUN** (extension reload and **Resume** from Shot 3 remain to be verified by the user in Chrome).

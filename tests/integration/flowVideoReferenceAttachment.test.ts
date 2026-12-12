@@ -63,6 +63,9 @@ async function fixture(
     detailRestoreDocumentId?: string;
     detailResolveFailure?: boolean;
     detailResolveCode?: string;
+    detailRestoreHref?: string;
+    tabUrl?: string;
+    detailResolveDelayMs?: number;
     captureBytes?: Uint8Array;
     captureFails?: boolean;
     captureCode?: string;
@@ -270,6 +273,9 @@ async function fixture(
     if (injection.func === flowResolveOriginalImageUrlInPage) {
       expect(injection.target).toEqual({ tabId, documentIds: [activeDocId] });
       expect(injection.args?.[0]).toMatchObject({ mediaId, galleryUrl: observedCandidateUrl });
+      if (overrides.detailResolveDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, overrides.detailResolveDelayMs));
+      }
       return [{ documentId: overrides.detailResolutionDocumentId ?? activeDocId, result: {
         ok: !overrides.detailResolveFailure,
         opened: true,
@@ -282,7 +288,7 @@ async function fixture(
     }
     if (injection.func === flowRestoreGalleryAfterOriginalResolutionInPage) {
       expect(injection.target).toEqual({ tabId, documentIds: [activeDocId] });
-      return [{ documentId: overrides.detailRestoreDocumentId ?? activeDocId, result: { ok: true, href: canonicalTarget } }];
+      return [{ documentId: overrides.detailRestoreDocumentId ?? activeDocId, result: { ok: true, href: overrides.detailRestoreHref ?? canonicalTarget } }];
     }
     if (injection.func === flowVideoGalleryCandidateInPage) {
       expect(injection.target).toEqual({ tabId, documentIds: [activeDocId] });
@@ -459,7 +465,7 @@ async function fixture(
   const handler = createFlowVideoAttachmentHandler({
     repositories,
     scripting: { executeScript },
-    getTab: async (id) => ({ id, url: canonicalTarget }),
+    getTab: async (id) => ({ id, url: overrides.tabUrl ?? canonicalTarget }),
     revalidate: async () => {
       verificationRevalidations += 1;
       if (overrides.changeOperationDuringVerification && verificationRevalidations === 2) {
@@ -2431,6 +2437,136 @@ describe("Flow video reference attachment request-to-handler integration (offlin
         }),
       });
       expect(f.addActivation).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("Flow /edit/ detail lifecycle and inspectReferenceBytes timeout budget", () => {
+    it("fails closed when detail restoration returns an /edit/ href instead of the gallery root", async () => {
+      const f = await fixture({
+        detailRestoreHref: `${canonicalTarget}/edit/268e65f5-7fd4-4918-9e9e-6744371d16a8`,
+      });
+      await expect(
+        f.client.request("flow.video.attachReference", { preparedBatchId: batchId, itemId }),
+      ).resolves.toMatchObject({
+        status: "blocked",
+        reason: "reference_gallery_restore_failed",
+      });
+      expect(f.addActivation).not.toHaveBeenCalled();
+      expect(
+        f.executeScript.mock.calls.some(
+          ([call]) => (call as MockInjection).func === flowVideoAttachmentStructurePreflightInPage,
+        ),
+      ).toBe(false);
+    });
+
+    it("refuses inspectReferenceBytes and attachReference safely when the tab is on /edit/ rather than gallery root", async () => {
+      const f = await fixture({
+        tabUrl: `${canonicalTarget}/edit/268e65f5-7fd4-4918-9e9e-6744371d16a8`,
+      });
+      await f.repositories.createFlowVideoQueue({
+        queueId: `flow-video:${batchId}`,
+        preparedBatchId: batchId,
+        state: "paused",
+        pauseReason: "reference_original_unavailable",
+        items: [{
+          itemId,
+          order: 0,
+          shotId: "1",
+          referenceId,
+          promptHash: f.item.contentHash,
+          state: "failed",
+          reason: "reference_original_unavailable",
+        }],
+        lastDispatchAt: null,
+        nextActionAt: null,
+        revision: 4,
+        createdAt: 1,
+        updatedAt: 2,
+      });
+
+      await expect(
+        f.client.request("flow.video.inspectReferenceBytes", { preparedBatchId: batchId, itemId }),
+      ).resolves.toEqual({ status: "blocked", reason: "gallery_root_required" });
+      await expect(
+        f.client.request("flow.video.attachReference", { preparedBatchId: batchId, itemId }),
+      ).resolves.toMatchObject({ status: "blocked", reason: "gallery_root_required" });
+      expect(f.executeScript).not.toHaveBeenCalled();
+      expect(f.addActivation).not.toHaveBeenCalled();
+
+      const fromCandidateFn = await fixture({
+        galleryCandidateHref: `${canonicalTarget}/edit/268e65f5-7fd4-4918-9e9e-6744371d16a8`,
+      });
+      await expect(
+        fromCandidateFn.client.request("flow.video.attachReference", { preparedBatchId: batchId, itemId }),
+      ).resolves.toMatchObject({ status: "blocked", reason: "gallery_root_required" });
+      expect(fromCandidateFn.addActivation).not.toHaveBeenCalled();
+    });
+
+    it("honors the 60s inspectReferenceBytes budget without hitting a 30s response_timeout and verifies SHA-256 before Add", async () => {
+      const token = "token_slow_inspect_ok";
+      const f = await fixture({
+        candidateSourceUrl: `https://flow.google.com/asb/${token}=s320`,
+        originalSourceUrl: `https://flow.google.com/asb/${token}=s0`,
+        verificationChip: { busy: "false", url: `https://flow.google.com/asb/${token}=s1600-rw` },
+        detailResolveDelayMs: 35_000,
+      });
+      await f.repositories.createFlowVideoQueue({
+        queueId: `flow-video:${batchId}`,
+        preparedBatchId: batchId,
+        state: "paused",
+        pauseReason: "reference_original_unavailable",
+        items: [{
+          itemId,
+          order: 0,
+          shotId: "1",
+          referenceId,
+          promptHash: f.item.contentHash,
+          state: "failed",
+          reason: "reference_original_unavailable",
+        }],
+        lastDispatchAt: null,
+        nextActionAt: null,
+        revision: 4,
+        createdAt: 1,
+        updatedAt: 2,
+      });
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        const inspectPromise = f.client.request("flow.video.inspectReferenceBytes", {
+          preparedBatchId: batchId,
+          itemId,
+        });
+        let inspectDone = false;
+        void inspectPromise.finally(() => { inspectDone = true; });
+        for (let step = 0; step < 240 && !inspectDone; step++) {
+          await vi.advanceTimersByTimeAsync(250);
+        }
+        await expect(inspectPromise).resolves.toMatchObject({
+          status: "inspected",
+          matches: true,
+          diagnostic: {
+            stage: "read_only_reference_inspection",
+            preparedSha256: f.pin.sha256,
+            candidateBytesSha256: f.pin.sha256,
+          },
+        });
+        expect(f.addActivation).not.toHaveBeenCalled();
+
+        const attachPromise = f.client.request("flow.video.attachReference", {
+          preparedBatchId: batchId,
+          itemId,
+        });
+        let attachDone = false;
+        void attachPromise.finally(() => { attachDone = true; });
+        for (let step = 0; step < 240 && !attachDone; step++) {
+          await vi.advanceTimersByTimeAsync(250);
+        }
+        await expect(attachPromise).resolves.toEqual({ status: "attached" });
+        expect(f.addActivation).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

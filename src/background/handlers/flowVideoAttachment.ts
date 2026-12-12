@@ -85,6 +85,19 @@ function isBoundFlowProjectUrl(rawUrl: string | undefined, projectId: string): b
   }
 }
 
+/** Matches only the project gallery root (excluding /edit/... detail views). */
+function isBoundFlowProjectGalleryUrl(rawUrl: string | undefined, projectId: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "https:" || url.hostname !== "flow.google.com" || url.username || url.password) return false;
+    const escapedProjectId = projectId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`^/(?:u/[0-9]+/)?project/${escapedProjectId}/?$`).test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
 function isAsbUrl(raw: string | undefined): boolean {
   if (!raw) return false;
   try {
@@ -104,6 +117,9 @@ export function flowVideoAttachmentStructurePreflightInPage(): {
   reason?: string;
   href: string;
 } {
+  if (/^\/(?:u\/[0-9]+\/)?project\/[^/]+\/edit(?:\/|$)/i.test(location.pathname)) {
+    return { ok: false, href: location.href, reason: "gallery_root_required" };
+  }
   const visible = (element: Element) => {
     const rect = element.getBoundingClientRect();
     const style = getComputedStyle(element);
@@ -151,6 +167,9 @@ export async function flowVideoGalleryCandidateInPage(
   candidate?: { id: string; url: string };
   reason?: string;
 }> {
+  if (/^\/(?:u\/[0-9]+\/)?project\/[^/]+\/edit(?:\/|$)/i.test(location.pathname)) {
+    return { ok: false, href: location.href, reason: "gallery_root_required" };
+  }
   const visible = (element: Element) => {
     const rect = element.getBoundingClientRect();
     const style = getComputedStyle(element);
@@ -179,45 +198,119 @@ export async function flowVideoGalleryCandidateInPage(
     const url = image.currentSrc || image.src;
     return url ? { candidate: { id: providerAssetId, url } } : {};
   };
-  const direct = read();
+  const readSettled = async (): Promise<
+    { candidate?: { id: string; url: string }; reason?: string }
+  > => {
+    let state = read();
+    if (state.reason || state.candidate) return state;
+    for (let settle = 0; settle < 3 && matchingImages().length === 1; settle++) {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      state = read();
+      if (state.reason || state.candidate) return state;
+    }
+    return state;
+  };
+  const direct = await readSettled();
   if (direct.reason)
     return { ok: false, href: location.href, reason: direct.reason };
   if (direct.candidate)
     return { ok: true, href: location.href, candidate: direct.candidate };
 
-  const scrollers = [
-    ...document.querySelectorAll<HTMLElement>(
-      "cdk-virtual-scroll-viewport",
-    ),
-  ].filter(
-    (scroller) =>
-      visible(scroller) &&
-      !scroller.closest("flow-base-prompt-box") &&
-      !scroller.closest("[role=listbox][aria-label='Asset list']"),
-  );
+  const projectScope =
+    [...document.querySelectorAll<HTMLElement>("flow-project-page, flow-project-shell")].find(visible) ??
+    document.body;
+  const isScrollStyle = (element: Element) => {
+    const oy = getComputedStyle(element).overflowY;
+    return oy === "auto" || oy === "scroll" || oy === "overlay";
+  };
+  const eligibleScroller = (element: Element | null | undefined): element is HTMLElement =>
+    Boolean(
+      element &&
+      element instanceof HTMLElement &&
+      element.isConnected &&
+      visible(element) &&
+      element.clientHeight > 0 &&
+      !element.closest("flow-base-prompt-box") &&
+      !element.closest("[role=listbox][aria-label='Asset list']") &&
+      !element.closest("mat-sidenav, nav, [role='navigation']"),
+    );
+  const seenScrollers = new Set<HTMLElement>();
+  const scrollers: HTMLElement[] = [];
+  const pushScroller = (element: Element | null | undefined) => {
+    if (!eligibleScroller(element) || seenScrollers.has(element)) return;
+    seenScrollers.add(element);
+    scrollers.push(element);
+  };
+  for (const el of document.querySelectorAll<HTMLElement>(
+    ".cdk-virtual-scrollable.page-container, .cdk-virtual-scrollable",
+  )) {
+    pushScroller(el);
+  }
+  const scrollAncestors: HTMLElement[] = [];
+  for (let ancestor = projectScope?.parentElement; ancestor; ancestor = ancestor.parentElement) {
+    if (eligibleScroller(ancestor) && isScrollStyle(ancestor) && ancestor.scrollHeight > ancestor.clientHeight + 2) {
+      scrollAncestors.push(ancestor);
+    }
+  }
+  const innerScrollables = projectScope
+    ? [...projectScope.querySelectorAll<HTMLElement>("*")].filter(
+        (element) =>
+          eligibleScroller(element) &&
+          isScrollStyle(element) &&
+          element.scrollHeight > element.clientHeight + 2,
+      )
+    : [];
+  for (const el of [...scrollAncestors, ...innerScrollables].sort(
+    (left, right) => right.scrollHeight - left.scrollHeight,
+  )) {
+    pushScroller(el);
+  }
+  for (const el of document.querySelectorAll<HTMLElement>("cdk-virtual-scroll-viewport")) {
+    pushScroller(el);
+  }
+  if (
+    document.scrollingElement instanceof HTMLElement &&
+    document.scrollingElement.scrollHeight > document.scrollingElement.clientHeight + 2
+  ) {
+    pushScroller(document.scrollingElement);
+  }
   const maxChecksPerScroller = 256;
   for (const scroller of scrollers) {
     const originalTop = scroller.scrollTop;
     const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     if (maxTop === 0) continue;
-    const step = Math.max(1, Math.floor(scroller.clientHeight * 0.75));
+    const step = Math.max(1, Math.floor(scroller.clientHeight * 0.5));
     const steps = Math.max(1, Math.ceil(maxTop / step) + 1);
     if (steps > maxChecksPerScroller) {
       scroller.scrollTop = originalTop;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      try {
+        scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+      } catch { /* ignore synthetic scroll event error */ }
+      await new Promise((resolve) => setTimeout(resolve, 60));
       return { ok: false, href: location.href, reason: "candidate_search_incomplete" };
     }
     for (let index = 0; index < steps; index++) {
       scroller.scrollTop = Math.min(maxTop, index * step);
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      const state = read();
+      try {
+        scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+      } catch { /* ignore synthetic scroll event error */ }
+      if (scroller === document.scrollingElement || scroller === document.documentElement) {
+        try {
+          window.dispatchEvent(new Event("scroll"));
+        } catch { /* ignore synthetic scroll event error */ }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      const state = await readSettled();
       if (state.reason)
         return { ok: false, href: location.href, reason: state.reason };
       if (state.candidate)
         return { ok: true, href: location.href, candidate: state.candidate };
     }
     scroller.scrollTop = originalTop;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    try {
+      scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+    } catch { /* ignore synthetic scroll event error */ }
+    await new Promise((resolve) => setTimeout(resolve, 60));
   }
   return { ok: false, href: location.href, reason: "candidate_missing" };
 }
@@ -1058,12 +1151,14 @@ export function createFlowVideoAttachmentHandler(deps: {
           try {
             const restored = await deps.scripting.executeScript({
               target, world: "MAIN", func: flowRestoreGalleryAfterOriginalResolutionInPage,
-              args: [{ mediaId: input.mediaId }],
+              args: [{ mediaId: input.mediaId, projectId: input.projectId }],
             });
             const result = restored[0]?.result as { ok?: boolean; href?: string; code?: string } | undefined;
             if (restored[0]?.documentId !== input.documentId || !result?.ok ||
-                !isBoundFlowProjectUrl(result.href, input.projectId))
-              failure = result?.code ?? "reference_gallery_restore_failed";
+                !isBoundFlowProjectGalleryUrl(result.href, input.projectId))
+              failure = result?.code && /^[a-z0-9_]{1,64}$/.test(result.code)
+                ? result.code
+                : "reference_gallery_restore_failed";
           } catch {
             failure = "reference_gallery_restore_failed";
           }
@@ -1537,6 +1632,8 @@ export function createFlowVideoAttachmentHandler(deps: {
         input.projectId
     )
       throw new Error("target_changed");
+    if (!isBoundFlowProjectGalleryUrl(value.href, input.projectId))
+      throw new Error("gallery_root_required");
     if (
       !value.ok ||
       value.candidate?.id !== input.mediaId ||
@@ -1687,7 +1784,10 @@ export function createFlowVideoAttachmentHandler(deps: {
         target,
         world: "ISOLATED",
         func: () => {
-          const visible = (element: Element) => {
+          if (/^\/(?:u\/[0-9]+\/)?project\/[^/]+\/edit(?:\/|$)/i.test(location.pathname)) {
+    return { ok: false, href: location.href, reason: "gallery_root_required" };
+  }
+  const visible = (element: Element) => {
             const rect = element.getBoundingClientRect();
             const style = getComputedStyle(element);
             return element.isConnected && rect.width > 0 && rect.height > 0 &&
@@ -1926,6 +2026,8 @@ export function createFlowVideoAttachmentHandler(deps: {
     const route = flowTabFromUrl(selected.tabId, "Flow", tab.url);
     if (!route || route.projectId !== binding.projectId || route.canonicalTarget !== selected.canonicalTarget)
       return { status: "blocked", reason: "inspection_route_changed" };
+    if (!isBoundFlowProjectGalleryUrl(tab.url, binding.projectId))
+      return { status: "blocked", reason: "gallery_root_required" };
     const resolveCandidate = () =>
       resolveGalleryCandidate({
         tabId: selected.tabId,
@@ -1980,7 +2082,8 @@ export function createFlowVideoAttachmentHandler(deps: {
       latestBinding.projectId !== binding.projectId ||
       latestBinding.extensionBuildId !== BUILD_ID || latestBinding.connectorBuildId !== BUILD_ID ||
       latestBinding.extensionProtocolVersion !== PROTOCOL_VERSION || latestBinding.connectorProtocolVersion !== CONNECTOR_PROTOCOL_VERSION ||
-      !latestRoute || latestRoute.projectId !== binding.projectId || latestRoute.canonicalTarget !== selected.canonicalTarget
+      !latestRoute || latestRoute.projectId !== binding.projectId || latestRoute.canonicalTarget !== selected.canonicalTarget ||
+      !isBoundFlowProjectGalleryUrl(latestTab.url, binding.projectId)
     ) return { status: "blocked", reason: "inspection_binding_changed" };
     if (latestBinding.documentId !== binding.documentId)
       return { status: "blocked", reason: "inspection_document_changed" };
@@ -2107,6 +2210,8 @@ export function createFlowVideoAttachmentHandler(deps: {
       route.canonicalTarget !== selected.canonicalTarget
     )
       return { status: "blocked", reason: "target_changed" };
+    if (!isBoundFlowProjectGalleryUrl(tab.url, binding.projectId))
+      return { status: "blocked", reason: "gallery_root_required" };
     let resolved: Awaited<ReturnType<typeof resolveGalleryCandidate>>;
     try {
       resolved = await resolveGalleryCandidate({
@@ -2192,7 +2297,7 @@ export function createFlowVideoAttachmentHandler(deps: {
       { ok?: boolean; reason?: string; href?: string } | undefined;
     if (
       composerCheck[0]?.documentId !== binding.documentId ||
-      !isBoundFlowProjectUrl(composerState?.href, binding.projectId)
+      !isBoundFlowProjectGalleryUrl(composerState?.href, binding.projectId)
     )
       return {
         status: "blocked",
@@ -2218,7 +2323,7 @@ export function createFlowVideoAttachmentHandler(deps: {
       fresh.canonicalTarget !== selected.canonicalTarget ||
       fresh.verificationBinding?.documentId !== binding.documentId ||
       fresh.verificationBinding.projectId !== binding.projectId ||
-      !isBoundFlowProjectUrl(freshTab.url, binding.projectId)
+      !isBoundFlowProjectGalleryUrl(freshTab.url, binding.projectId)
     )
       return { status: "blocked", reason: "target_changed" };
     let candidateAsbToken: string | undefined;
@@ -2259,7 +2364,7 @@ export function createFlowVideoAttachmentHandler(deps: {
         binding.documentId ||
       immediatelyBeforeAction.verificationBinding.projectId !==
         binding.projectId ||
-      !isBoundFlowProjectUrl(actionTab.url, binding.projectId)
+      !isBoundFlowProjectGalleryUrl(actionTab.url, binding.projectId)
     ) {
       await deps.repositories.putFlowVideoAttachmentOperation({
         ...op,

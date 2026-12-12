@@ -466,6 +466,504 @@ describe("Flow original reference source resolution (Section 9.B)", () => {
   });
 });
 
+describe("Flow /edit/ detail view resolution and gallery restoration", () => {
+  afterEach(() => {
+    window.history.replaceState({}, "", "/");
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function installProjectGallery(id: string, galleryUrl: string, projectPath = "/project/project-98fde37f") {
+    window.history.replaceState({}, "", projectPath);
+    return install(`<flow-image-tile><img data-media-id="${id}" src="${galleryUrl}"></flow-image-tile>`);
+  }
+
+  function renderNewEditLayout(doc: Document, options: {
+    projectPath?: string;
+    editId?: string;
+    heroUrl: string;
+    heroLoaded?: boolean;
+    heroRect?: { width: number; height: number };
+    selectedRailUrl?: string;
+    otherRailUrls?: string[];
+    promptPreviewUrl?: string;
+    extraMainImgUrl?: string;
+    includeDone?: boolean;
+    includeBack?: boolean;
+  }) {
+    const projectPath = options.projectPath ?? "/project/project-98fde37f";
+    const editId = options.editId ?? "a68a160d-4113-455e-b467-fc44877f797a";
+    window.history.pushState({}, "", `${projectPath}/edit/${editId}`);
+    doc.body.innerHTML = `
+      <header>
+        ${options.includeBack === false ? "" : '<button aria-label="Back"><mat-icon aria-hidden="true">arrow_back</mat-icon></button>'}
+        <span>Aerial view</span>
+        ${(options.otherRailUrls ?? []).map((url) => `<flow-navigation-rail-thumbnail><button aria-current="false"><img src="${url}"></button></flow-navigation-rail-thumbnail>`).join("")}
+        ${options.selectedRailUrl ? `<flow-navigation-rail-thumbnail><button aria-current="true"><img src="${options.selectedRailUrl}"></button></flow-navigation-rail-thumbnail>` : ""}
+        <button aria-label="Hide history">Hide history</button>
+        <button aria-label="Download">Download</button>
+        <button aria-label="Share">Share</button>
+        <button aria-label="Delete">Delete</button>
+        ${options.includeDone === false ? "" : "<button>Done</button>"}
+      </header>
+      <main>
+        <img data-hero-image src="${options.heroUrl}">
+        ${options.extraMainImgUrl ? `<img data-extra-image src="${options.extraMainImgUrl}">` : ""}
+        <div><button>Edit</button><button>Animate</button></div>
+      </main>
+      ${options.promptPreviewUrl ? `<section class="collapsed-prompt-widget"><img data-prompt-thumb src="${options.promptPreviewUrl}"><span>{"scene":"prompt"}</span></section>` : ""}
+    `;
+    sizeElements(doc);
+    const hero = doc.querySelector<HTMLImageElement>("[data-hero-image]")!;
+    const loaded = options.heroLoaded ?? true;
+    Object.defineProperties(hero, {
+      complete: { configurable: true, value: loaded },
+      naturalWidth: { configurable: true, value: loaded ? 1376 : 0 },
+      naturalHeight: { configurable: true, value: loaded ? 768 : 0 },
+    });
+    if (options.heroRect) {
+      hero.getBoundingClientRect = () => ({
+        x: 0,
+        y: 0,
+        width: options.heroRect!.width,
+        height: options.heroRect!.height,
+        top: 0,
+        right: options.heroRect!.width,
+        bottom: options.heroRect!.height,
+        left: 0,
+        toJSON: () => ({}),
+      });
+    }
+    const promptImg = doc.querySelector<HTMLImageElement>("[data-prompt-thumb]");
+    if (promptImg) {
+      Object.defineProperties(promptImg, {
+        complete: { configurable: true, value: true },
+        naturalWidth: { configurable: true, value: 320 },
+        naturalHeight: { configurable: true, value: 180 },
+      });
+    }
+    for (const img of doc.querySelectorAll<HTMLImageElement>("flow-navigation-rail-thumbnail img, [data-extra-image]")) {
+      Object.defineProperties(img, {
+        complete: { configurable: true, value: true },
+        naturalWidth: { configurable: true, value: 320 },
+        naturalHeight: { configurable: true, value: 180 },
+      });
+    }
+    return hero;
+  }
+
+  it("resolves the hero image in Flow's updated /edit/{id} layout without matching rail thumbnails or needing Read-only alt text", async () => {
+    const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
+    const token = "updated_ui_token_alpha";
+    const galleryUrl = `https://flow.google.com/asb/${token}=s1600-rw`;
+    const heroUrl = `https://flow.google.com/asb/${token}=s0`;
+    const railUrl = `https://flow.google.com/asb/${token}=s320`;
+    const doc = installProjectGallery(id, galleryUrl);
+    doc.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      renderNewEditLayout(doc, {
+        heroUrl,
+        heroRect: { width: 1000, height: 560 },
+        selectedRailUrl: railUrl,
+        otherRailUrls: [
+          "https://flow.google.com/asb/other_shot_1=s320",
+          "https://flow.google.com/asb/other_shot_2=s320",
+        ],
+        promptPreviewUrl: railUrl,
+      });
+    });
+
+    const result = await flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl });
+    expect(result).toMatchObject({
+      ok: true,
+      opened: true,
+      url: heroUrl,
+      href: expect.stringMatching(/\/project\/project-98fde37f\/edit\/a68a160d-4113-455e-b467-fc44877f797a$/),
+    });
+  });
+
+  it("waits briefly for a larger hero image decoding behind a smaller same-token prompt preview on /edit/", async () => {
+    vi.useFakeTimers();
+    const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
+    const token = "delayed_edit_hero_token";
+    const galleryUrl = `https://flow.google.com/asb/${token}=s1600-rw`;
+    const heroUrl = `https://flow.google.com/asb/${token}=s0`;
+    const thumbUrl = `https://flow.google.com/asb/${token}=s320`;
+    const doc = installProjectGallery(id, galleryUrl);
+    doc.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      const hero = renderNewEditLayout(doc, {
+        heroUrl,
+        heroLoaded: false,
+        heroRect: { width: 960, height: 540 },
+        selectedRailUrl: thumbUrl,
+        promptPreviewUrl: thumbUrl,
+      });
+      let ready = false;
+      Object.defineProperties(hero, {
+        complete: { configurable: true, get: () => ready },
+        naturalWidth: { configurable: true, get: () => (ready ? 1376 : 0) },
+        naturalHeight: { configurable: true, get: () => (ready ? 768 : 0) },
+      });
+      setTimeout(() => { ready = true; }, 200);
+    });
+
+    const pending = flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl });
+    await vi.advanceTimersByTimeAsync(400);
+    await expect(pending).resolves.toMatchObject({ ok: true, opened: true, url: heroUrl });
+  });
+
+  it("fails closed on /edit/ for wrong ASB token, wrong flow-content UUID, unclassified CDN host, ambiguous detail, cross-project route, or already-open route", async () => {
+    vi.useFakeTimers();
+    const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
+    const token = "pinned_token_edit";
+    const galleryUrl = `https://flow.google.com/asb/${token}=s1600-rw`;
+
+    // Already open on /edit/ before click
+    installProjectGallery(id, galleryUrl, "/project/project-98fde37f/edit/e-existing");
+    await expect(flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl })).resolves.toMatchObject({
+      ok: false,
+      opened: false,
+      code: "reference_detail_already_open",
+    });
+
+    // Wrong ASB token in selected rail / hero
+    const docWrongAsb = installProjectGallery(id, galleryUrl);
+    docWrongAsb.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      renderNewEditLayout(docWrongAsb, {
+        heroUrl: "https://flow.google.com/asb/wrong_token_999=s0",
+        selectedRailUrl: "https://flow.google.com/asb/wrong_token_999=s320",
+      });
+    });
+    const pendingWrongAsb = flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl });
+    await vi.advanceTimersByTimeAsync(9_000);
+    await expect(pendingWrongAsb).resolves.toMatchObject({
+      ok: false,
+      opened: true,
+      code: "reference_asb_token_mismatch",
+    });
+
+    // Wrong flow-content UUID
+    const docWrongUuid = installProjectGallery(id, `https://flow-content.google/image/${id}?sig=1`);
+    docWrongUuid.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      renderNewEditLayout(docWrongUuid, {
+        heroUrl: "https://flow-content.google/image/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa?sig=wrong",
+        selectedRailUrl: `https://flow.google.com/asb/${token}=s320`,
+      });
+    });
+    const pendingWrongUuid = flowResolveOriginalImageUrlInPage({
+      mediaId: id,
+      galleryUrl: `https://flow-content.google/image/${id}?sig=1`,
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(pendingWrongUuid).resolves.toMatchObject({ ok: false, opened: true, code: "reference_media_id_mismatch" });
+
+    // Unclassified CDN host
+    const docUnclassified = installProjectGallery(id, galleryUrl);
+    docUnclassified.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      renderNewEditLayout(docUnclassified, {
+        heroUrl: "https://lh4.googleusercontent.com/unclassified-hero",
+      });
+    });
+    const pendingUnclassified = flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl });
+    await vi.advanceTimersByTimeAsync(9_000);
+    await expect(pendingUnclassified).resolves.toMatchObject({
+      ok: false,
+      opened: true,
+      code: "reference_detail_url_unclassified",
+    });
+
+    // Ambiguous accepted + wrong asset outside rail/tiles
+    const docAmbiguous = installProjectGallery(id, galleryUrl);
+    docAmbiguous.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      renderNewEditLayout(docAmbiguous, {
+        heroUrl: `https://flow.google.com/asb/${token}=s0`,
+        extraMainImgUrl: "https://flow.google.com/asb/foreign_token=s0",
+      });
+    });
+    const pendingAmbiguous = flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl });
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(pendingAmbiguous).resolves.toMatchObject({
+      ok: false,
+      opened: true,
+      code: "reference_detail_ambiguous",
+    });
+
+    // Cross-project route navigation
+    const docWrongProj = installProjectGallery(id, galleryUrl);
+    docWrongProj.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      renderNewEditLayout(docWrongProj, {
+        projectPath: "/project/other-project",
+        heroUrl: `https://flow.google.com/asb/${token}=s0`,
+      });
+    });
+    const pendingWrongProj = flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl });
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(pendingWrongProj).resolves.toMatchObject({
+      ok: false,
+      code: "reference_detail_project_mismatch",
+    });
+  });
+
+  it("allows flow-content hero image even when the navigation rail displays an /asb preview", async () => {
+    const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
+    const galleryUrl = `https://flow-content.google/image/${id}?sig=gallery`;
+    const heroUrl = `https://flow-content.google/image/${id}?sig=hero`;
+    const doc = installProjectGallery(id, galleryUrl);
+    doc.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      renderNewEditLayout(doc, {
+        heroUrl,
+        selectedRailUrl: "https://flow.google.com/asb/rail_preview_token=s320",
+      });
+    });
+    await expect(flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl })).resolves.toMatchObject({
+      ok: true,
+      opened: true,
+      url: heroUrl,
+    });
+  });
+
+  it("restores the gallery root via Done or Back arrow, never clicking unsafe buttons and never false-passing while still on /edit/", async () => {
+    vi.useFakeTimers();
+    const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
+    const projectPath = "/project/project-98fde37f";
+    const galleryUrl = "https://flow.google.com/asb/restore_token=s1600-rw";
+
+    // Case 1: Stuck on /edit/ with flow-image-tile still mounted in DOM must NOT false-pass
+    window.history.replaceState({}, "", `${projectPath}/edit/edit-stuck`);
+    install(`<flow-image-tile><img data-media-id="${id}" src="${galleryUrl}"></flow-image-tile>`);
+    const historyBackSpy = vi.spyOn(window.history, "back").mockImplementation(() => {});
+    const pendingStuck = flowRestoreGalleryAfterOriginalResolutionInPage({ mediaId: id, projectId: "project-98fde37f" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(pendingStuck).resolves.toMatchObject({
+      ok: false,
+      code: "reference_gallery_restore_failed",
+    });
+    historyBackSpy.mockRestore();
+
+    // Case 2: Done button exits /edit/ back to /project/{id} without clicking unsafe toolbar actions
+    window.history.replaceState({}, "", projectPath);
+    window.history.pushState({}, "", `${projectPath}/edit/edit-done`);
+    const docDone = install(`
+      <header>
+        <button>Delete</button>
+        <button>Download</button>
+        <button>Share</button>
+        <button>Hide history</button>
+        <button>Done</button>
+      </header>
+      <main><button>Edit</button><button>Animate</button></main>
+    `);
+    const unsafeClick = vi.fn();
+    for (const label of ["Delete", "Download", "Share", "Hide history", "Edit", "Animate"]) {
+      const btn = [...docDone.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!;
+      btn.addEventListener("click", unsafeClick);
+    }
+    const doneBtn = [...docDone.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Done")!;
+    doneBtn.addEventListener("click", () => {
+      window.history.pushState({}, "", projectPath);
+      docDone.body.innerHTML = `<flow-image-tile><img data-media-id="${id}" src="${galleryUrl}"></flow-image-tile>`;
+      sizeElements(docDone);
+    });
+    const expectedOrigin = window.location.origin;
+    const pendingDone = flowRestoreGalleryAfterOriginalResolutionInPage({ mediaId: id, projectId: "project-98fde37f" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(pendingDone).resolves.toMatchObject({
+      ok: true,
+      href: `${expectedOrigin}${projectPath}`,
+    });
+    expect(unsafeClick).not.toHaveBeenCalled();
+
+    // Case 3: Back-arrow button fallback when Done is absent
+    window.history.replaceState({}, "", `${projectPath}/edit/edit-back`);
+    const docBack = install(`<header><button aria-label="Back"><mat-icon aria-hidden="true">arrow_back</mat-icon></button></header>`);
+    docBack.querySelector('button[aria-label="Back"]')!.addEventListener("click", () => {
+      window.history.pushState({}, "", projectPath);
+      docBack.body.innerHTML = `<flow-image-tile><img data-media-id="${id}" src="${galleryUrl}"></flow-image-tile>`;
+      sizeElements(docBack);
+    });
+    const pendingBack = flowRestoreGalleryAfterOriginalResolutionInPage({ mediaId: id, projectId: "project-98fde37f" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(pendingBack).resolves.toMatchObject({
+      ok: true,
+      href: `${expectedOrigin}${projectPath}`,
+    });
+
+    // Case 4: history.back() fallback when both Done and Back buttons are absent
+    window.history.replaceState({}, "", `${projectPath}/edit/edit-hist`);
+    const docHist = install(`<div>No header buttons</div>`);
+    const backSpy = vi.spyOn(window.history, "back").mockImplementation(() => {
+      window.history.replaceState({}, "", projectPath);
+      docHist.body.innerHTML = `<flow-image-tile><img data-media-id="${id}" src="${galleryUrl}"></flow-image-tile>`;
+      sizeElements(docHist);
+    });
+    const pendingHist = flowRestoreGalleryAfterOriginalResolutionInPage({ mediaId: id, projectId: "project-98fde37f" });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(pendingHist).resolves.toMatchObject({
+      ok: true,
+      href: `${expectedOrigin}${projectPath}`,
+    });
+    expect(backSpy).toHaveBeenCalledTimes(1);
+
+    // Case 5: Wrong project mismatch rejected immediately
+    window.history.replaceState({}, "", "/project/other-project");
+    await expect(
+      flowRestoreGalleryAfterOriginalResolutionInPage({ mediaId: id, projectId: "project-98fde37f" }),
+    ).resolves.toMatchObject({ ok: false, code: "reference_gallery_restore_project_mismatch" });
+  });
+
+  it("refuses gallery candidate search immediately on /edit/ without scrolling", async () => {
+    window.history.replaceState({}, "", "/project/project-98fde37f/edit/a68a160d");
+    const doc = install(
+      `<cdk-virtual-scroll-viewport><flow-image-tile><img data-media-id="asset-1" src="https://flow.google.com/asb/t=s320"></flow-image-tile></cdk-virtual-scroll-viewport>`,
+    );
+    const viewport = doc.querySelector<HTMLElement>("cdk-virtual-scroll-viewport")!;
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 500 },
+      scrollHeight: { value: 2000 },
+    });
+    await expect(flowVideoGalleryCandidateInPage("asset-1")).resolves.toMatchObject({
+      ok: false,
+      reason: "gallery_root_required",
+    });
+  });
+
+  it("resolves selected rail /asb image on live /edit/ canvas views with no standalone hero <img> and fails closed on mismatch or plain lh3 rail", async () => {
+    vi.useFakeTimers();
+    const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
+    const token = "canvas_edit_rail_token";
+    const galleryUrl = `https://flow.google.com/asb/${token}=s1600-rw`;
+    const railUrl = `https://flow.google.com/asb/${token}=s1600-rw`;
+    const doc = installProjectGallery(id, galleryUrl);
+
+    doc.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      window.history.pushState({}, "", "/project/project-98fde37f/edit/b2b13fca-3484-4024-ac14-a749af24bb89");
+      doc.body.innerHTML = `
+        <header>
+          <button aria-label="Back button to go to previous page"><mat-icon>arrow_back</mat-icon></button>
+          <button aria-label="Previous media"><mat-icon>arrow_left</mat-icon></button>
+          <flow-navigation-rail-thumbnail><button aria-current="false"><img src="https://flow.google.com/asb/other_rail=s1600-rw"></button></flow-navigation-rail-thumbnail>
+          <flow-navigation-rail-thumbnail><button aria-current="true"><img alt="Aerial view" src="${railUrl}"></button></flow-navigation-rail-thumbnail>
+          <button aria-label="Next media"><mat-icon>arrow_right</mat-icon></button>
+          <button aria-label="Done editing">Done</button>
+        </header>
+        <main>
+          <div><canvas width="598" height="811"></canvas></div>
+          <div><button>Edit</button><button>Animate</button></div>
+        </main>
+        <flow-image-tile><img data-media-id="${id}" src="${galleryUrl}"></flow-image-tile>
+      `;
+      sizeElements(doc);
+      const canvas = doc.querySelector<HTMLCanvasElement>("canvas")!;
+      canvas.getBoundingClientRect = () => ({
+        x: 0,
+        y: 0,
+        width: 665,
+        height: 902,
+        top: 0,
+        right: 665,
+        bottom: 902,
+        left: 0,
+        toJSON: () => ({}),
+      });
+      for (const img of doc.querySelectorAll<HTMLImageElement>("img")) {
+        Object.defineProperties(img, {
+          complete: { configurable: true, value: true },
+          naturalWidth: { configurable: true, value: 1376 },
+          naturalHeight: { configurable: true, value: 768 },
+        });
+      }
+    });
+
+    const pending = flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl });
+    await vi.advanceTimersByTimeAsync(200);
+    await expect(pending).resolves.toMatchObject({
+      ok: true,
+      opened: true,
+      url: railUrl,
+      href: expect.stringMatching(/\/edit\/b2b13fca-3484-4024-ac14-a749af24bb89$/),
+    });
+
+    // Wrong ASB token in selected rail on canvas /edit/ view must still refuse
+    const docWrongRail = installProjectGallery(id, galleryUrl);
+    docWrongRail.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      window.history.pushState({}, "", "/project/project-98fde37f/edit/wrong-rail");
+      docWrongRail.body.innerHTML = `
+        <flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://flow.google.com/asb/foreign_rail_token=s1600-rw"></button></flow-navigation-rail-thumbnail>
+        <main><canvas width="598" height="811"></canvas></main>
+      `;
+      sizeElements(docWrongRail);
+      const canvas = docWrongRail.querySelector<HTMLCanvasElement>("canvas")!;
+      canvas.getBoundingClientRect = () => ({
+        x: 0, y: 0, width: 665, height: 902, top: 0, right: 665, bottom: 902, left: 0, toJSON: () => ({}),
+      });
+    });
+    const pendingWrong = flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl });
+    await vi.advanceTimersByTimeAsync(9_000);
+    await expect(pendingWrong).resolves.toMatchObject({
+      ok: false,
+      opened: true,
+      code: "reference_asb_token_mismatch",
+    });
+
+    // Untokenized lh3 rail thumbnail on canvas /edit/ must NOT be promoted without identity
+    const docLh3Rail = installProjectGallery(id, galleryUrl);
+    docLh3Rail.querySelector("flow-image-tile")!.addEventListener("click", () => {
+      window.history.pushState({}, "", "/project/project-98fde37f/edit/lh3-rail");
+      docLh3Rail.body.innerHTML = `
+        <flow-navigation-rail-thumbnail><button aria-current="true"><img src="https://lh3.googleusercontent.com/unverified-rail"></button></flow-navigation-rail-thumbnail>
+        <main><canvas width="598" height="811"></canvas></main>
+      `;
+      sizeElements(docLh3Rail);
+      const canvas = docLh3Rail.querySelector<HTMLCanvasElement>("canvas")!;
+      canvas.getBoundingClientRect = () => ({
+        x: 0, y: 0, width: 665, height: 902, top: 0, right: 665, bottom: 902, left: 0, toJSON: () => ({}),
+      });
+    });
+    const pendingLh3 = flowResolveOriginalImageUrlInPage({ mediaId: id, galleryUrl });
+    await vi.advanceTimersByTimeAsync(9_000);
+    await expect(pendingLh3).resolves.toMatchObject({
+      ok: false,
+      opened: true,
+      code: "reference_original_unavailable",
+    });
+  });
+
+  it("restores gallery using Flow's live Back button label ('Back button to go to previous page') and never clicks Previous/Next media carousel arrows", async () => {
+    vi.useFakeTimers();
+    const id = "66c14f25-59b9-42ea-a6f7-8eeb627dcf87";
+    const projectPath = "/project/project-98fde37f";
+    const galleryUrl = "https://flow.google.com/asb/restore_live_label=s1600-rw";
+    window.history.replaceState({}, "", `${projectPath}/edit/b2b13fca-3484-4024-ac14-a749af24bb89`);
+
+    const doc = install(`
+      <header>
+        <button aria-label="Back button to go to previous page"><mat-icon>arrow_back</mat-icon></button>
+        <button aria-label="Previous media"><mat-icon>arrow_left</mat-icon></button>
+        <button aria-label="Next media"><mat-icon>arrow_right</mat-icon></button>
+        <button aria-label="Done editing">Done</button>
+      </header>
+    `);
+    const carouselClick = vi.fn();
+    doc.querySelector('button[aria-label="Previous media"]')!.addEventListener("click", carouselClick);
+    doc.querySelector('button[aria-label="Next media"]')!.addEventListener("click", carouselClick);
+    const backClick = vi.fn(() => {
+      window.history.pushState({}, "", projectPath);
+      doc.body.innerHTML = `<flow-image-tile><img data-media-id="${id}" src="${galleryUrl}"></flow-image-tile>`;
+      sizeElements(doc);
+    });
+    doc.querySelector('button[aria-label="Back button to go to previous page"]')!.addEventListener("click", backClick);
+
+    const expectedOrigin = window.location.origin;
+    const pending = flowRestoreGalleryAfterOriginalResolutionInPage({ mediaId: id, projectId: "project-98fde37f" });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(pending).resolves.toMatchObject({
+      ok: true,
+      href: `${expectedOrigin}${projectPath}`,
+    });
+    expect(backClick).toHaveBeenCalledTimes(1);
+    expect(carouselClick).not.toHaveBeenCalled();
+  });
+});
+
 describe("production Flow video attachment picker action", () => {
   it("finds the exact pinned asset in the middle of a long virtualized project gallery", async () => {
     const doc = install("");

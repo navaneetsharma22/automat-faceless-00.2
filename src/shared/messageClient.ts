@@ -79,7 +79,7 @@ export function createFoundationClient(
                     "response_wait",
                   ),
                 ),
-              Math.min(30_000, Math.max(1, timeouts[type])),
+              Math.min(90_000, Math.max(1, timeouts[type])),
             );
           }),
         ]);

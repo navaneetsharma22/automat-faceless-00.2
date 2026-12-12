@@ -641,6 +641,129 @@ export async function flowResolveOriginalImageUrlInPage(input: {
     return "unclassified";
   };
 
+  const parseProjectRoute = (rawHref: string): {
+    valid: boolean;
+    isFlowHost: boolean;
+    origin: string;
+    account: string;
+    projectId?: string;
+    editId?: string;
+  } => {
+    try {
+      const parsed = new URL(rawHref);
+      const isFlowHost = parsed.hostname === "flow.google.com";
+      if (isFlowHost) {
+        if (
+          parsed.protocol !== "https:" ||
+          parsed.username ||
+          parsed.password ||
+          (parsed.port && parsed.port !== "443")
+        ) {
+          return { valid: false, isFlowHost, origin: parsed.origin, account: "" };
+        }
+      }
+      const match =
+        /^\/(?:u\/([0-9]+)\/)?project\/([A-Za-z0-9_-]+)(?:\/edit\/([A-Za-z0-9_-]+))?\/?$/.exec(
+          parsed.pathname,
+        );
+      if (isFlowHost && !match) {
+        return { valid: false, isFlowHost, origin: parsed.origin, account: "" };
+      }
+      return {
+        valid: true,
+        isFlowHost,
+        origin: parsed.origin,
+        account: match?.[1] ?? "",
+        projectId: match?.[2],
+        editId: match?.[3],
+      };
+    } catch {
+      return { valid: false, isFlowHost: false, origin: "", account: "" };
+    }
+  };
+  const initialRoute = parseProjectRoute(location.href);
+  if (initialRoute.isFlowHost && !initialRoute.valid) {
+    return { ok: false, opened: false, href: location.href, code: "reference_detail_project_mismatch" };
+  }
+  const EDIT_EXCLUDED_ANCESTORS =
+    'flow-image-tile, flow-video-tile, flow-gallery, flow-grid-tile-container, flow-navigation-rail-thumbnail, flow-base-prompt-box, flow-rich-text-editor, flow-ingredient-bar, flow-image-ingredient-chip, flow-video-ingredient-chip, flow-character-ingredient-chip, .frame-trigger, [role="listbox"], [role="option"], [role="menu"], [role="toolbar"], header, nav, [role="navigation"], [role="banner"]';
+  const isDecorativeEditAsset = (rawUrl: string): boolean => {
+    if (!rawUrl) return true;
+    try {
+      const parsed = new URL(rawUrl, location.href);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.protocol !== "blob:") {
+        return true;
+      }
+      if (parsed.hostname === "fonts.googleapis.com" || /(?:^|\.)gstatic\.com$/i.test(parsed.hostname)) {
+        return true;
+      }
+      if (/\.svg$/i.test(parsed.pathname)) return true;
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const editRouteDetailCandidate = (attemptNumber: number): { image?: HTMLImageElement; ambiguous?: boolean; waitingForHero?: boolean } => {
+    const candidates = [...document.querySelectorAll<HTMLImageElement>("img")].filter((candidate) => {
+      if (!visible(candidate) || candidate.closest(EDIT_EXCLUDED_ANCESTORS)) return false;
+      const url = imageUrl(candidate);
+      return Boolean(url) && !isDecorativeEditAsset(url) && !isLh3Detail(url);
+    });
+    if (!candidates.length) return {};
+    const accepted: HTMLImageElement[] = [];
+    const mismatched: HTMLImageElement[] = [];
+    const unclassified: HTMLImageElement[] = [];
+    for (const candidate of candidates) {
+      const url = imageUrl(candidate);
+      const id = classifyDetail(url);
+      if (id === "accepted") accepted.push(candidate);
+      else if (id === "wrong_media_id" || id === "wrong_asb_token" || id === "asb_token_missing") {
+        mismatched.push(candidate);
+      } else {
+        unclassified.push(candidate);
+      }
+    }
+    if (accepted.length > 0 && mismatched.length > 0) {
+      return { ambiguous: true };
+    }
+    const sortByHeroResolution = (list: HTMLImageElement[]) =>
+      [...list].sort((left, right) => {
+        const leftLoaded = left.complete && left.naturalWidth > 0 && left.naturalHeight > 0 ? 1 : 0;
+        const rightLoaded = right.complete && right.naturalWidth > 0 && right.naturalHeight > 0 ? 1 : 0;
+        if (rightLoaded !== leftLoaded) return rightLoaded - leftLoaded;
+        const naturalDiff = right.naturalWidth * right.naturalHeight - left.naturalWidth * left.naturalHeight;
+        if (naturalDiff !== 0) return naturalDiff;
+        const lr = left.getBoundingClientRect();
+        const rr = right.getBoundingClientRect();
+        return rr.width * rr.height - lr.width * lr.height;
+      });
+    if (accepted.length > 0) {
+      const sorted = sortByHeroResolution(accepted);
+      const best = sorted[0]!;
+      const bestArea = best.getBoundingClientRect().width * best.getBoundingClientRect().height;
+      const bestLoaded = best.complete && best.naturalWidth > 0 && best.naturalHeight > 0;
+      if (bestLoaded && attemptNumber < 40) {
+        const largerIncomplete = accepted.some((candidate) => {
+          if (candidate === best) return false;
+          if (candidate.complete && candidate.naturalWidth > 0 && candidate.naturalHeight > 0) return false;
+          const r = candidate.getBoundingClientRect();
+          return r.width * r.height >= bestArea * 4;
+        });
+        if (largerIncomplete) {
+          return { waitingForHero: true };
+        }
+      }
+      return { image: best };
+    }
+    if (mismatched.length > 0) {
+      return { image: sortByHeroResolution(mismatched)[0] };
+    }
+    if (unclassified.length > 0) {
+      return { image: sortByHeroResolution(unclassified)[0] };
+    }
+    return {};
+  };
+  let observedWrongMediaId = false;
   const altDetailImages = () => [...document.querySelectorAll<HTMLImageElement>('img[alt="Read-only image view"]')].filter(visible);
   const overlayRoots = () => [...document.querySelectorAll<HTMLElement>(
     '[role="dialog"], dialog, [aria-modal="true"], [class*="overlay" i], [class*="modal" i], [class*="viewer" i], [class*="lightbox" i]',
@@ -670,7 +793,9 @@ export async function flowResolveOriginalImageUrlInPage(input: {
       )[0];
   };
 
-  if (altDetailImages().length) return { ok: false, opened: false, href: location.href, code: "reference_detail_already_open" };
+  if (altDetailImages().length || initialRoute.editId) {
+    return { ok: false, opened: false, href: location.href, code: "reference_detail_already_open" };
+  }
   const matches = [...document.querySelectorAll<HTMLImageElement>("flow-image-tile img[data-media-id]")]
     .filter((image) => image.dataset.mediaId === input.mediaId && visible(image));
   if (matches.length !== 1) return { ok: false, opened: false, href: location.href, code: matches.length ? "candidate_ambiguous" : "candidate_missing" };
@@ -730,6 +855,28 @@ export async function flowResolveOriginalImageUrlInPage(input: {
       }
     }
 
+    const currentRoute = parseProjectRoute(location.href);
+    if (
+      !currentRoute.valid ||
+      (initialRoute.isFlowHost &&
+        (currentRoute.origin !== initialRoute.origin ||
+          currentRoute.account !== initialRoute.account ||
+          currentRoute.projectId !== initialRoute.projectId)) ||
+      (!initialRoute.isFlowHost &&
+        initialRoute.projectId !== undefined &&
+        (currentRoute.account !== initialRoute.account ||
+          currentRoute.projectId !== initialRoute.projectId))
+    ) {
+      return {
+        ok: false,
+        opened: overlayObserved,
+        href: location.href,
+        code: "reference_detail_project_mismatch",
+      };
+    }
+    const onEditRoute = Boolean(currentRoute.editId);
+    if (activationIndex > 0 && onEditRoute) overlayObserved = true;
+
     // Overlay roots only count after an activation attempt, so an unrelated
     // dialog already on the page cannot suppress the tile click.
     const roots = activationIndex > 0 ? overlayRoots() : [];
@@ -737,7 +884,76 @@ export async function flowResolveOriginalImageUrlInPage(input: {
     const altImages = altDetailImages();
     if (altImages.length > 1) return { ok: false, opened: true, href: location.href, code: "reference_detail_ambiguous" };
     if (altImages.length) overlayObserved = true;
-    const current = altImages[0] ?? structuralDetailImage(roots);
+
+    let railConflict = false;
+    let selectedRailImg: HTMLImageElement | undefined;
+    if (activationIndex > 0 && onEditRoute) {
+      const selectedRailButtons = [
+        ...document.querySelectorAll<HTMLButtonElement>(
+          'flow-navigation-rail-thumbnail button[aria-current="true"]',
+        ),
+      ].filter(visible);
+      if (selectedRailButtons.length > 1) {
+        return { ok: false, opened: true, href: location.href, code: "reference_detail_ambiguous" };
+      }
+      const selectedRailButton = selectedRailButtons[0];
+      if (selectedRailButton) {
+        const railImages = [...selectedRailButton.querySelectorAll<HTMLImageElement>("img")].filter(visible);
+        if (railImages.length > 1) {
+          return { ok: false, opened: true, href: location.href, code: "reference_detail_ambiguous" };
+        }
+        const railImg = railImages[0];
+        if (railImg) {
+          selectedRailImg = railImg;
+          const railIdentity = classifyDetail(imageUrl(railImg));
+          if (railIdentity === "wrong_media_id") {
+            observedWrongMediaId = true;
+            railConflict = true;
+          } else if (expectedAsbToken && railIdentity === "wrong_asb_token") {
+            observedWrongAsbToken = true;
+            railConflict = true;
+          } else if (expectedAsbToken && railIdentity === "asb_token_missing") {
+            railConflict = true;
+          }
+        }
+      }
+    }
+
+    const editResolution =
+      activationIndex > 0 && onEditRoute ? editRouteDetailCandidate(attempt) : {};
+    if (editResolution.ambiguous) {
+      return { ok: false, opened: true, href: location.href, code: "reference_detail_ambiguous" };
+    }
+    if (editResolution.waitingForHero) {
+      sawAcceptedIncomplete = true;
+    }
+    const heroCandidate =
+      altImages[0] ?? structuralDetailImage(roots) ?? editResolution.image;
+    const hasEditCanvas =
+      activationIndex > 0 &&
+      onEditRoute &&
+      [...document.querySelectorAll<HTMLCanvasElement>("canvas")].some((canvas) => {
+        if (!visible(canvas) || canvas.closest(EDIT_EXCLUDED_ANCESTORS)) return false;
+        const rect = canvas.getBoundingClientRect();
+        return (
+          (rect.width >= 120 && rect.height >= 120) ||
+          (canvas.width >= 120 && canvas.height >= 120)
+        );
+      });
+    const canUseSelectedRailFallback =
+      activationIndex > 0 &&
+      onEditRoute &&
+      !railConflict &&
+      !heroCandidate &&
+      !editResolution.ambiguous &&
+      !editResolution.waitingForHero &&
+      !sawUnclassified &&
+      Boolean(selectedRailImg) &&
+      !isLh3Detail(imageUrl(selectedRailImg!)) &&
+      (Boolean(hasEditCanvas) || attempt >= 8);
+    const current = railConflict
+      ? undefined
+      : (heroCandidate ?? (canUseSelectedRailFallback ? selectedRailImg : undefined));
 
     if (current) {
       overlayObserved = true;
@@ -832,12 +1048,15 @@ export async function flowResolveOriginalImageUrlInPage(input: {
       nextActivationAt = attempt + 24;
     }
     if (!overlayObserved && activationIndex >= activationTargets.length && attempt >= nextActivationAt + 20) break;
+    if (overlayObserved && attempt >= 160) break;
 
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 
   if (!overlayObserved)
     return { ok: false, opened: false, href: location.href, code: lastPinnedTileCount > 1 ? "candidate_ambiguous" : "reference_detail_not_opened" };
+  if (observedWrongMediaId)
+    return { ok: false, opened: true, href: location.href, code: "reference_media_id_mismatch" };
   if (observedWrongAsbToken)
     return { ok: false, opened: true, href: location.href, code: "reference_asb_token_mismatch" };
   if (sawAcceptedIncomplete)
@@ -850,6 +1069,7 @@ export async function flowResolveOriginalImageUrlInPage(input: {
 /** Closes only the detail overlay opened by the resolver and confirms the gallery tile is restored. */
 export async function flowRestoreGalleryAfterOriginalResolutionInPage(input: {
   mediaId: string;
+  projectId?: string;
 }): Promise<{ ok: boolean; href: string; code?: string }> {
   const visible = (element: Element) => {
     const rect = element.getBoundingClientRect();
@@ -857,17 +1077,216 @@ export async function flowRestoreGalleryAfterOriginalResolutionInPage(input: {
     return element.isConnected && rect.width > 0 && rect.height > 0 &&
       style.display !== "none" && style.visibility !== "hidden";
   };
+  const parseProjectRoute = (rawHref: string) => {
+    try {
+      const parsed = new URL(rawHref);
+      const isFlowHost = parsed.hostname === "flow.google.com";
+      if (isFlowHost) {
+        if (
+          parsed.protocol !== "https:" ||
+          parsed.username ||
+          parsed.password ||
+          (parsed.port && parsed.port !== "443")
+        ) {
+          return { valid: false, isFlowHost, origin: parsed.origin, account: "", pathname: parsed.pathname };
+        }
+      }
+      const match =
+        /^\/(?:u\/([0-9]+)\/)?project\/([A-Za-z0-9_-]+)(?:\/edit\/([A-Za-z0-9_-]+))?\/?$/.exec(
+          parsed.pathname,
+        );
+      if (isFlowHost && !match) {
+        return { valid: false, isFlowHost, origin: parsed.origin, account: "", pathname: parsed.pathname };
+      }
+      return {
+        valid: true,
+        isFlowHost,
+        origin: parsed.origin,
+        account: match?.[1] ?? "",
+        projectId: match?.[2],
+        editId: match?.[3],
+        pathname: parsed.pathname,
+      };
+    } catch {
+      return { valid: false, isFlowHost: false, origin: "", account: "", pathname: "" };
+    }
+  };
+  const initialRoute = parseProjectRoute(location.href);
+  const expectedProjectId = input.projectId ?? initialRoute.projectId;
+  const routeMismatch = (route: ReturnType<typeof parseProjectRoute>): boolean => {
+    if (!route.valid) return true;
+    if (route.isFlowHost && expectedProjectId && route.projectId !== expectedProjectId) return true;
+    if (initialRoute.isFlowHost) {
+      return (
+        route.origin !== initialRoute.origin ||
+        route.account !== initialRoute.account ||
+        (expectedProjectId !== undefined && route.projectId !== expectedProjectId)
+      );
+    }
+    return Boolean(
+      initialRoute.projectId !== undefined &&
+      expectedProjectId !== undefined &&
+      (route.projectId !== expectedProjectId || route.account !== initialRoute.account),
+    );
+  };
+  const isOnEditRoute = (route: ReturnType<typeof parseProjectRoute>): boolean =>
+    Boolean(route.editId) || /^\/(?:u\/[0-9]+\/)?edit(?:\/|$)/i.test(route.pathname);
+
+  const EXCLUDED_CONTROLS =
+    'flow-image-tile, flow-video-tile, flow-gallery, flow-grid-tile-container, flow-navigation-rail-thumbnail, flow-base-prompt-box, flow-rich-text-editor, flow-ingredient-bar, flow-image-ingredient-chip, flow-video-ingredient-chip, flow-character-ingredient-chip, .frame-trigger, [role="listbox"], [role="option"], [role="menu"], [role="menuitem"]';
+  const UNSAFE_LABEL_RE =
+    /\b(?:delete|remove|trash|discard|share|download|export|upscale|edit|animate|generate|create|retry|regenerate|favorite|like|heart|history|hide|show|settings|submit|add|paste|prompt)\b/i;
+
+  const nonIconText = (root: Element): string => {
+    let out = "";
+    for (const node of root.childNodes) {
+      if (node.nodeType === 3) out += node.textContent ?? "";
+      else if (node.nodeType === 1) {
+        const el = node as Element;
+        if (
+          el.localName === "mat-icon" ||
+          el.localName === "svg" ||
+          el.getAttribute("aria-hidden") === "true"
+        ) {
+          continue;
+        }
+        out += ` ${nonIconText(el)}`;
+      }
+    }
+    return out.trim().replace(/\s+/g, " ").toLowerCase();
+  };
+  const iconText = (root: Element): string =>
+    [...root.querySelectorAll("mat-icon")]
+      .map((icon) => (icon.textContent ?? "").trim().replace(/\s+/g, " ").toLowerCase())
+      .filter(Boolean)
+      .join(" ");
+  const controlCandidates = () =>
+    [...document.querySelectorAll<HTMLElement>('button, [role="button"]')].filter((btn) => {
+      if (!visible(btn)) return false;
+      if ((btn as HTMLButtonElement).disabled || btn.hasAttribute("disabled") || btn.getAttribute("aria-disabled") === "true") {
+        return false;
+      }
+      return !btn.closest(EXCLUDED_CONTROLS);
+    });
+  const CAROUSEL_NAV_RE = /\b(?:media|carousel|slide)\b/i;
+  const findSafeDoneButton = (): HTMLElement | undefined => {
+    const matches = controlCandidates().filter((btn) => {
+      const aria = (btn.getAttribute("aria-label") ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+      const label = nonIconText(btn);
+      const raw = (btn.textContent ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+      if (UNSAFE_LABEL_RE.test(aria) || UNSAFE_LABEL_RE.test(label) || UNSAFE_LABEL_RE.test(raw)) {
+        return false;
+      }
+      return aria === "done" || aria === "done editing" || label === "done";
+    });
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+  const findSafeBackButton = (): HTMLElement | undefined => {
+    const matches = controlCandidates().filter((btn) => {
+      const aria = (btn.getAttribute("aria-label") ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+      const label = nonIconText(btn);
+      const icons = iconText(btn);
+      const raw = (btn.textContent ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+      if (
+        UNSAFE_LABEL_RE.test(aria) ||
+        UNSAFE_LABEL_RE.test(label) ||
+        UNSAFE_LABEL_RE.test(raw) ||
+        CAROUSEL_NAV_RE.test(aria) ||
+        CAROUSEL_NAV_RE.test(label) ||
+        CAROUSEL_NAV_RE.test(raw)
+      ) {
+        return false;
+      }
+      if (
+        /^(?:back|go back|back button(?: to go)? to previous page|back to (?:project|gallery|previous page)|return to (?:project|gallery|previous page)|navigate back|close detail|close)$/.test(
+          aria,
+        )
+      ) {
+        return !label || label === aria || /^(?:back|close)$/.test(label);
+      }
+      if (!label && /^(?:arrow_back|keyboard_backspace|arrow_back_ios|arrow_back_ios_new)$/.test(icons)) {
+        return !aria || /^(?:back|go back|return|navigate back|previous page)\b/.test(aria);
+      }
+      return false;
+    });
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+
+  if (routeMismatch(initialRoute)) {
+    return { ok: false, href: location.href, code: "reference_gallery_restore_project_mismatch" };
+  }
+
   const dispatchEscape = (target: EventTarget) => target.dispatchEvent(
     new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }),
   );
   dispatchEscape(document);
   dispatchEscape(window);
-  for (let attempt = 0; attempt < 60; attempt++) {
+
+  let triedBack = false;
+  let triedDone = false;
+  let triedHistoryBack = false;
+  let nextNavAt = 4;
+  let firstOffEditAttempt: number | undefined;
+
+  for (let attempt = 0; attempt < 80; attempt++) {
+    const route = parseProjectRoute(location.href);
+    if (routeMismatch(route)) {
+      return { ok: false, href: location.href, code: "reference_gallery_restore_project_mismatch" };
+    }
+    const onEdit = isOnEditRoute(route);
+    if (onEdit) {
+      firstOffEditAttempt = undefined;
+    } else if (firstOffEditAttempt === undefined) {
+      firstOffEditAttempt = attempt;
+    }
+
     const details = [...document.querySelectorAll<HTMLImageElement>('img[alt="Read-only image view"]')].filter(visible);
     const tiles = [...document.querySelectorAll<HTMLImageElement>("flow-image-tile img[data-media-id]")]
       .filter((image) => image.dataset.mediaId === input.mediaId && visible(image));
-    if (!details.length && tiles.length === 1) return { ok: true, href: location.href };
-    if (details.length > 1 || tiles.length > 1) return { ok: false, href: location.href, code: "reference_gallery_restore_ambiguous" };
+
+    if (!onEdit && !details.length) {
+      if (tiles.length === 1) return { ok: true, href: location.href };
+      if (tiles.length > 1) return { ok: false, href: location.href, code: "reference_gallery_restore_ambiguous" };
+      const viewport = document.querySelector<HTMLElement>("cdk-virtual-scroll-viewport");
+      const anyRenderedTiles = [...document.querySelectorAll<HTMLImageElement>("flow-image-tile img[data-media-id]")].filter(visible);
+      if (
+        viewport &&
+        visible(viewport) &&
+        anyRenderedTiles.length > 0 &&
+        firstOffEditAttempt !== undefined &&
+        attempt - firstOffEditAttempt >= 6
+      ) {
+        return { ok: true, href: location.href };
+      }
+    }
+    if (details.length > 1) {
+      return { ok: false, href: location.href, code: "reference_gallery_restore_ambiguous" };
+    }
+
+    if (onEdit && !triedBack && attempt >= nextNavAt) {
+      triedBack = true;
+      const backButton = findSafeBackButton();
+      if (backButton) {
+        backButton.click();
+        nextNavAt = attempt + 10;
+      }
+    }
+    if (onEdit && triedBack && !triedDone && attempt >= nextNavAt) {
+      triedDone = true;
+      const doneButton = findSafeDoneButton();
+      if (doneButton) {
+        doneButton.click();
+        nextNavAt = attempt + 10;
+      }
+    }
+    if (onEdit && triedDone && !triedHistoryBack && attempt >= nextNavAt) {
+      triedHistoryBack = true;
+      if (typeof history !== "undefined" && typeof history.back === "function") {
+        history.back();
+        nextNavAt = attempt + 12;
+      }
+    }
+
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return { ok: false, href: location.href, code: "reference_gallery_restore_failed" };
